@@ -1,0 +1,322 @@
+"""LangGraph + Groq + LangChain tools Intelligent Onboarding Assistant."""
+
+from __future__ import annotations
+
+import json
+import logging
+import operator
+from typing import Annotated, Any, TypedDict
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_groq import ChatGroq
+from langgraph.graph import END, START, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
+
+from app.config import get_settings
+from app.services.agent_tools import (
+    TOOL_ACTIVITY_MESSAGES,
+    build_authorized_tools,
+    query_company_policies,
+    query_document_status,
+    query_employee_details,
+    query_employee_statistics,
+    query_onboarding_status,
+    query_pending_tasks,
+    query_team_onboarding_status,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_AGENT_ITERATIONS = 6
+
+
+class OnboardingAgentState(TypedDict):
+    messages: Annotated[list[BaseMessage], operator.add]
+    iterations: int
+
+
+def build_langgraph_agent(llm_with_tools: Any, tools: list[Any], *, max_iterations: int = MAX_AGENT_ITERATIONS):
+    """Compile a bounded LangGraph StateGraph loop: START -> agent -> (tools -> agent) -> END."""
+
+    async def agent_node(state: OnboardingAgentState) -> dict[str, Any]:
+        response = await llm_with_tools.ainvoke(state["messages"])
+        return {
+            "messages": [response],
+            "iterations": state.get("iterations", 0) + 1,
+        }
+
+    def route_after_agent(state: OnboardingAgentState) -> str:
+        if state.get("iterations", 0) >= max_iterations:
+            return END
+        decision = tools_condition(state)
+        return "tools" if decision == "tools" else END
+
+    graph_builder = StateGraph(OnboardingAgentState)
+    graph_builder.add_node("agent", agent_node)
+    graph_builder.add_node("tools", ToolNode(tools))
+    graph_builder.add_edge(START, "agent")
+    graph_builder.add_conditional_edges("agent", route_after_agent, {"tools": "tools", END: END})
+    graph_builder.add_edge("tools", "agent")
+    return graph_builder.compile()
+
+
+def _role_system_prompt(current_user: dict[str, Any]) -> str:
+    role = current_user.get("role", "EMPLOYEE")
+    name = current_user.get("full_name", "User")
+    return (
+        f"You are the Intelligent Onboarding Assistant for an enterprise HRMS platform. "
+        f"The authenticated user is {name} with role {role}. "
+        "Always use the provided authorized tools to retrieve real data before answering. "
+        "Use get_company_policies for company policy questions, and combine it with onboarding database tools "
+        "(such as get_document_status, get_pending_tasks, or get_onboarding_status) when both policy rules and "
+        "user records are relevant. "
+        "Never invent company policies, employee data, task statuses, document statuses, or statistics. "
+        "When answering from get_company_policies, always cite the exact source policy title(s). "
+        "If get_company_policies indicates no relevant information was found, clearly state that the requested "
+        "information is not available in the published company policies. "
+        "Strictly respect role boundaries: if a tool returns an authorization denial, "
+        "clearly inform the user that access is denied and never guess restricted information. "
+        "Be concise, helpful, and structured."
+    )
+
+
+async def _fallback_without_groq(
+    db: Any,
+    current_user: dict[str, Any],
+    user_message: str,
+) -> dict[str, Any]:
+    """Transparent fallback when GROQ_API_KEY is unset; calls authorized backend queries directly."""
+    role = current_user.get("role", "EMPLOYEE")
+    q = user_message.lower()
+    tools_used: list[str] = []
+    sources: list[dict[str, Any]] = []
+    sections: list[str] = [
+        "GROQ_API_KEY is not configured in the backend environment, so live Groq LLM synthesis is unavailable. "
+        "Here are the verified results from authorized backend services:"
+    ]
+
+    is_policy_intent = any(
+        w in q
+        for w in (
+            "policy",
+            "policies",
+            "pto",
+            "leave",
+            "reimbursement",
+            "handbook",
+            "mfa",
+            "remote",
+            "equipment",
+            "required",
+            "before joining",
+            "benefit",
+            "holiday",
+            "vacation",
+            "sick",
+        )
+    )
+    is_doc_intent = any(
+        w in q
+        for w in (
+            "document",
+            "id",
+            "proof",
+            "upload",
+            "certificate",
+            "passport",
+            "approved",
+            "rejected",
+            "pending doc",
+        )
+    )
+    is_task_intent = any(w in q for w in ("task", "pending", "checklist", "complete", "overdue", "incomplete", "before joining"))
+    is_status_intent = any(w in q for w in ("status", "progress", "onboarding", "profile", "manager", "team", "stat", "how many"))
+
+    if is_policy_intent or not (is_doc_intent or is_task_intent or is_status_intent):
+        pol_res = await query_company_policies(db, current_user, query=user_message)
+        tools_used.append("get_company_policies")
+        if pol_res.get("found"):
+            sources = pol_res.get("sources", [])
+            excerpts = [f"[{p['title']}] {p['excerpt']}" for p in pol_res.get("policies", [])]
+            src_names = ", ".join(f"{s['title']} ({s['category']})" for s in sources)
+            sections.append("Policy Answer:\n" + "\n".join(excerpts) + f"\n\nSources: {src_names}")
+        elif not (is_doc_intent or is_task_intent or is_status_intent):
+            sections.append(
+                "No relevant information was found in the published company policies. "
+                "I cannot answer questions outside the available policy documents and onboarding records."
+            )
+
+    if role == "EMPLOYEE":
+        if is_doc_intent:
+            doc_res = await query_document_status(db, current_user)
+            tools_used.append("get_document_status")
+            s = doc_res.get("summary", {})
+            missing = doc_res.get("missing_required_documents", [])
+            sections.append(
+                f"Your Documents: {s.get('approved', 0)} approved, {s.get('pending', 0)} pending, "
+                f"{s.get('rejected', 0)} rejected. Missing required: {', '.join(missing) or 'None'}."
+            )
+        if is_task_intent:
+            task_res = await query_pending_tasks(db, current_user)
+            tools_used.append("get_pending_tasks")
+            titles = [t["title"] for t in task_res.get("tasks", [])]
+            sections.append(
+                f"Pending tasks ({task_res.get('pending_count', 0)}): {', '.join(titles) or 'None'}."
+            )
+        if is_status_intent:
+            status_res = await query_onboarding_status(db, current_user)
+            tools_used.append("get_onboarding_status")
+            if "error" in status_res:
+                sections.append(status_res["error"])
+            else:
+                sections.append(
+                    f"Onboarding progress: {status_res.get('onboarding_progress', 0)}% "
+                    f"({status_res.get('onboarding_status', 'not_started')}), "
+                    f"tasks {status_res.get('tasks', {}).get('completed', 0)}/{status_res.get('tasks', {}).get('total', 0)} completed."
+                )
+    elif role == "MANAGER":
+        if is_task_intent:
+            task_res = await query_pending_tasks(db, current_user)
+            tools_used.append("get_pending_tasks")
+            sections.append(
+                f"Pending team tasks: {task_res.get('pending_count', 0)} across {', '.join(task_res.get('employees_with_incomplete_tasks', [])) or 'no employees'}."
+            )
+        if is_status_intent or is_doc_intent:
+            team_res = await query_team_onboarding_status(db, current_user)
+            tools_used.append("get_team_onboarding_status")
+            sections.append(
+                f"Team size: {team_res.get('team_size', 0)}, average progress: {team_res.get('average_progress', 0)}%."
+            )
+    elif role == "HR":
+        if is_doc_intent:
+            doc_res = await query_document_status(db, current_user, status_filter="pending")
+            tools_used.append("get_document_status")
+            s = doc_res.get("summary", {})
+            sections.append(
+                f"Documents: {s.get('pending', 0)} pending, {s.get('approved', 0)} approved, {s.get('rejected', 0)} rejected."
+            )
+        if is_task_intent:
+            task_res = await query_pending_tasks(db, current_user, overdue_only=("overdue" in q))
+            tools_used.append("get_pending_tasks")
+            sections.append(
+                f"Incomplete tasks: {task_res.get('pending_count', 0)} (overdue: {task_res.get('overdue_count', 0)})."
+            )
+        if is_status_intent:
+            stat_res = await query_employee_statistics(db, current_user)
+            tools_used.append("get_employee_statistics")
+            sections.append(
+                f"Total employees: {stat_res.get('total_employees', 0)}, average progress: {stat_res.get('average_progress', 0)}%."
+            )
+    elif role == "ADMIN":
+        if is_doc_intent:
+            doc_res = await query_document_status(db, current_user)
+            tools_used.append("get_document_status")
+            sections.append(doc_res.get("error", "Access denied."))
+        elif is_status_intent:
+            stat_res = await query_employee_statistics(db, current_user)
+            tools_used.append("get_employee_statistics")
+            u = stat_res.get("users", {})
+            by_role = u.get("by_role", {})
+            sections.append(
+                f"System users: {u.get('total', 0)} total ({u.get('active', 0)} active, {u.get('inactive', 0)} inactive) — "
+                f"HR: {by_role.get('HR', 0)}, Managers: {by_role.get('MANAGER', 0)}, Employees: {by_role.get('EMPLOYEE', 0)}."
+            )
+
+    dedup_tools = list(dict.fromkeys(tools_used))
+    activities = [TOOL_ACTIVITY_MESSAGES.get(t, f"Running {t}...") for t in dedup_tools]
+    return {
+        "reply": "\n\n".join(sections),
+        "tools_used": dedup_tools,
+        "activities": activities,
+        "sources": sources,
+        "groq_configured": False,
+    }
+
+
+async def run_onboarding_assistant(
+    *,
+    db: Any,
+    current_user: dict[str, Any],
+    history: list[dict[str, Any]],
+    user_message: str,
+    employee_doc: dict[str, Any] | None = None,
+    llm_override: Any = None,
+    max_iterations: int = MAX_AGENT_ITERATIONS,
+) -> dict[str, Any]:
+    """Run the unified LangGraph onboarding assistant with strict RBAC tools."""
+    settings = get_settings()
+    tools = build_authorized_tools(db, current_user)
+
+    if llm_override is None and not settings.GROQ_API_KEY.strip():
+        return await _fallback_without_groq(db, current_user, user_message)
+
+    try:
+        if llm_override is not None:
+            llm_with_tools = llm_override
+        else:
+            llm_with_tools = ChatGroq(
+                api_key=settings.GROQ_API_KEY.strip(),
+                model=settings.GROQ_MODEL,
+                temperature=0.1,
+            ).bind_tools(tools)
+
+        graph = build_langgraph_agent(llm_with_tools, tools, max_iterations=max_iterations)
+
+        lc_messages: list[BaseMessage] = [SystemMessage(content=_role_system_prompt(current_user))]
+        for msg in history[-12:]:
+            msg_role = msg.get("role")
+            content = msg.get("content", "")
+            if msg_role == "user" and content:
+                lc_messages.append(HumanMessage(content=content))
+            elif msg_role == "assistant" and content:
+                lc_messages.append(AIMessage(content=content))
+        lc_messages.append(HumanMessage(content=user_message))
+
+        result = await graph.ainvoke(
+            {"messages": lc_messages, "iterations": 0},
+            config={"recursion_limit": max_iterations * 2 + 4},
+        )
+        final_messages = result.get("messages", [])
+
+        tools_used: list[str] = []
+        sources: list[dict[str, Any]] = []
+        for msg in final_messages:
+            if isinstance(msg, ToolMessage) and msg.name:
+                if msg.name not in tools_used:
+                    tools_used.append(msg.name)
+                if msg.name == "get_company_policies" and isinstance(msg.content, str):
+                    try:
+                        parsed = json.loads(msg.content)
+                        for src in parsed.get("sources", []):
+                            if src not in sources:
+                                sources.append(src)
+                    except Exception:
+                        pass
+
+        reply_text = ""
+        for msg in reversed(final_messages):
+            if isinstance(msg, AIMessage) and msg.content:
+                reply_text = msg.content if isinstance(msg.content, str) else str(msg.content)
+                break
+
+        if not reply_text:
+            reply_text = "I retrieved the information, but could not format a final summary. Please try rephrasing your question."
+
+        activities = [TOOL_ACTIVITY_MESSAGES.get(t, f"Running {t}...") for t in tools_used]
+        return {
+            "reply": reply_text,
+            "tools_used": tools_used,
+            "activities": activities,
+            "sources": sources,
+            "groq_configured": True,
+        }
+    except Exception as exc:
+        logger.exception("Onboarding assistant execution failed: %s", exc)
+        return {
+            "reply": "The AI assistant encountered an error communicating with the language model service. Please try again.",
+            "tools_used": [],
+            "activities": [],
+            "sources": [],
+            "groq_configured": bool(settings.GROQ_API_KEY.strip()),
+            "error": True,
+        }

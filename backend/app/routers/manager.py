@@ -1,0 +1,207 @@
+"""Manager-only routes strictly scoped to employees assigned to the current manager."""
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, status
+
+from app.db import get_db
+from app.deps import parse_object_id, require_roles
+from app.models import serialize_doc
+
+router = APIRouter(
+    prefix="/manager",
+    tags=["Manager"],
+    dependencies=[Depends(require_roles("MANAGER"))],
+)
+
+
+@router.get("/employees")
+async def get_assigned_employees(
+    current_user: dict[str, Any] = Depends(require_roles("MANAGER")),
+) -> dict[str, Any]:
+    db = get_db()
+    manager_id = current_user["id"]
+    employees = await db["employees"].find({"manager_id": manager_id}).sort("full_name", 1).to_list(length=500)
+
+    emp_ids = [str(e["_id"]) for e in employees]
+    tasks = (
+        await db["onboarding_tasks"].find({"employee_id": {"$in": emp_ids}}).to_list(length=2000)
+        if emp_ids
+        else []
+    )
+    docs = (
+        await db["documents"].find({"employee_id": {"$in": emp_ids}}).to_list(length=2000)
+        if emp_ids
+        else []
+    )
+
+    results = []
+    for emp in employees:
+        item = serialize_doc(emp)
+        eid = item["id"]
+        e_tasks = [t for t in tasks if t.get("employee_id") == eid]
+        e_docs = [d for d in docs if d.get("employee_id") == eid]
+        item["joining_date"] = item.get("joining_date") or item.get("start_date", "")
+        item["designation"] = item.get("designation") or item.get("job_title", "")
+        item["task_stats"] = {
+            "total": len(e_tasks),
+            "completed": sum(1 for t in e_tasks if t.get("status") == "completed"),
+            "pending": sum(1 for t in e_tasks if t.get("status") != "completed"),
+        }
+        approved_docs = sum(1 for d in e_docs if d.get("status") == "approved")
+        total_docs = len(e_docs)
+        item["document_stats"] = {
+            "total": total_docs,
+            "pending": sum(1 for d in e_docs if d.get("status") == "pending"),
+            "approved": approved_docs,
+            "rejected": sum(1 for d in e_docs if d.get("status") == "rejected"),
+            "verification_progress": round((approved_docs / total_docs) * 100) if total_docs else 0,
+        }
+        results.append(item)
+
+    return {"employees": results}
+
+
+@router.get("/employees/{employee_id}")
+async def get_assigned_employee_detail(
+    employee_id: str,
+    current_user: dict[str, Any] = Depends(require_roles("MANAGER")),
+) -> dict[str, Any]:
+    db = get_db()
+    emp_oid = parse_object_id(employee_id, "employee ID")
+    emp = await db["employees"].find_one({"_id": emp_oid})
+    if not emp:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
+
+    if emp.get("manager_id") != current_user["id"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You may only view employees assigned to you.",
+        )
+
+    tasks = await db["onboarding_tasks"].find({"employee_id": employee_id}).sort("due_date", 1).to_list(length=200)
+    docs = await db["documents"].find({"employee_id": employee_id}).sort("created_at", -1).to_list(length=200)
+
+    return {
+        "employee": serialize_doc(emp),
+        "tasks": [serialize_doc(t) for t in tasks],
+        "documents": [serialize_doc(d, exclude={"stored_path"}) for d in docs],
+    }
+
+
+@router.get("/progress")
+async def get_team_progress(
+    current_user: dict[str, Any] = Depends(require_roles("MANAGER")),
+) -> dict[str, Any]:
+    db = get_db()
+    employees = await db["employees"].find({"manager_id": current_user["id"]}).to_list(length=500)
+    team_size = len(employees)
+    avg_progress = (
+        round(sum(e.get("onboarding_progress", 0) for e in employees) / team_size)
+        if team_size
+        else 0
+    )
+    completed_count = sum(1 for e in employees if e.get("onboarding_status") == "completed")
+    in_progress_count = sum(1 for e in employees if e.get("onboarding_status") == "in_progress")
+    not_started_count = team_size - completed_count - in_progress_count
+
+    emp_ids = [str(e["_id"]) for e in employees]
+    tasks = (
+        await db["onboarding_tasks"].find({"employee_id": {"$in": emp_ids}}).to_list(length=2000)
+        if emp_ids
+        else []
+    )
+    docs = (
+        await db["documents"].find({"employee_id": {"$in": emp_ids}}).to_list(length=2000)
+        if emp_ids
+        else []
+    )
+
+    members = []
+    for e in employees:
+        eid = str(e["_id"])
+        e_tasks = [t for t in tasks if t.get("employee_id") == eid]
+        e_docs = [d for d in docs if d.get("employee_id") == eid]
+        members.append(
+            {
+                "id": eid,
+                "full_name": e["full_name"],
+                "designation": e.get("designation") or e.get("job_title", ""),
+                "job_title": e.get("job_title") or e.get("designation", ""),
+                "department": e["department"],
+                "joining_date": e.get("joining_date") or e.get("start_date", ""),
+                "start_date": e.get("start_date") or e.get("joining_date", ""),
+                "onboarding_status": e.get("onboarding_status", "not_started"),
+                "onboarding_progress": e.get("onboarding_progress", 0),
+                "pending_tasks": sum(1 for t in e_tasks if t.get("status") != "completed"),
+                "total_tasks": len(e_tasks),
+                "doc_approved": sum(1 for d in e_docs if d.get("status") == "approved"),
+                "doc_total": len(e_docs),
+            }
+        )
+
+    return {
+        "team_size": team_size,
+        "average_progress": avg_progress,
+        "completed_employees": completed_count,
+        "in_progress_employees": in_progress_count,
+        "not_started_employees": not_started_count,
+        "members": members,
+    }
+
+
+@router.get("/pending-activities")
+async def get_pending_activities(
+    current_user: dict[str, Any] = Depends(require_roles("MANAGER")),
+) -> dict[str, Any]:
+    db = get_db()
+    employees = await db["employees"].find({"manager_id": current_user["id"]}).to_list(length=500)
+    emp_map = {str(e["_id"]): e for e in employees}
+    emp_ids = list(emp_map.keys())
+
+    if not emp_ids:
+        return {"pending_tasks": [], "pending_documents": []}
+
+    pending_tasks_raw = (
+        await db["onboarding_tasks"]
+        .find({"employee_id": {"$in": emp_ids}, "status": {"$ne": "completed"}})
+        .sort("due_date", 1)
+        .to_list(length=500)
+    )
+    pending_docs_raw = (
+        await db["documents"]
+        .find({"employee_id": {"$in": emp_ids}, "status": {"$in": ["pending", "rejected"]}})
+        .sort("created_at", -1)
+        .to_list(length=500)
+    )
+
+    pending_tasks = []
+    for t in pending_tasks_raw:
+        item = serialize_doc(t)
+        emp = emp_map.get(item.get("employee_id", ""))
+        item["employee_name"] = emp["full_name"] if emp else "Unknown"
+        pending_tasks.append(item)
+
+    pending_docs = []
+    for d in pending_docs_raw:
+        item = serialize_doc(d, exclude={"stored_path"})
+        emp = emp_map.get(item.get("employee_id", ""))
+        item["employee_name"] = emp["full_name"] if emp else "Unknown"
+        pending_docs.append(item)
+
+    return {
+        "pending_tasks": pending_tasks,
+        "pending_documents": pending_docs,
+    }
+
+
+@router.get("/policies")
+async def list_published_policies_for_manager() -> dict[str, Any]:
+    db = get_db()
+    policies = (
+        await db["policies"]
+        .find({"is_published": {"$ne": False}})
+        .sort("created_at", -1)
+        .to_list(length=200)
+    )
+    return {"policies": [serialize_doc(p, exclude={"stored_path"}) for p in policies]}
