@@ -17,16 +17,27 @@ dist-ssr/
 *.local
 .vite/
 
-# Environment variables
+# Environment variables & secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+*.pem
+*.key
 
-# Uploads & Runtime Artifacts
+# Uploads, Private Storage & Vector/Local Databases
 backend/uploads/
 backend/protected_storage/
+protected_storage/
 uploads/
 chroma_db/
+**/chroma_db/
+backend/.test_*/
+backend/.live_*/
+*.sqlite3
+*.db
 *.log
 
 # IDE / OS
