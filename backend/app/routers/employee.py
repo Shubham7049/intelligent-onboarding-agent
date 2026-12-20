@@ -13,6 +13,7 @@ from app.routers.onboarding import _update_task_handler
 from app.services.audit import create_notification, log_audit
 from app.services.onboarding import (
     check_upcoming_task_deadlines,
+    enrich_task_metadata,
     redact_employee_for_role,
     resolve_safe_stored_path,
     sync_policy_acknowledgement_task,
@@ -99,7 +100,7 @@ async def list_my_tasks(
         .sort("due_date", 1)
         .to_list(length=500)
     )
-    return {"tasks": [serialize_doc(t) for t in tasks]}
+    return {"tasks": [enrich_task_metadata(serialize_doc(t)) for t in tasks]}
 
 
 @router.patch("/tasks/{task_id}")

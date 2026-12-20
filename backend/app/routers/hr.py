@@ -24,7 +24,9 @@ from app.security import hash_password
 from app.routers.employees import _apply_employee_update
 from app.services.audit import create_notification, log_audit, recalculate_employee_progress
 from app.services.onboarding import (
+    create_custom_onboarding_task,
     create_employee_with_account,
+    enrich_task_metadata,
     redact_employee_for_role,
     resolve_safe_stored_path,
     sync_task_on_document_verification,
@@ -137,7 +139,7 @@ async def list_tasks(
 
     enriched = []
     for task in tasks:
-        item = serialize_doc(task)
+        item = enrich_task_metadata(serialize_doc(task))
         emp = emp_map.get(item.get("employee_id", ""))
         item["employee_name"] = emp["full_name"] if emp else "Unknown"
         item["employee_department"] = emp["department"] if emp else ""
@@ -151,58 +153,18 @@ async def create_task(
     payload: CreateTaskRequest,
     current_user: dict[str, Any] = Depends(require_roles("HR")),
 ) -> dict[str, Any]:
-    db = get_db()
-    emp_oid = parse_object_id(payload.employee_id, "employee ID")
-    emp = await db["employees"].find_one({"_id": emp_oid})
-    if not emp:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
-
-    now = datetime.now(timezone.utc)
-    existing_count = await db["onboarding_tasks"].count_documents({"employee_id": payload.employee_id})
-    task_doc = {
-        "employee_id": payload.employee_id,
-        "assigned_by": current_user["id"],
-        "title": payload.title.strip(),
-        "description": payload.description.strip(),
-        "category": payload.category.strip() or "General",
-        "priority": payload.priority,
-        "status": "pending",
-        "due_date": payload.due_date.strip(),
-        "task_type": payload.task_type,
-        "doc_type": payload.doc_type,
-        "requires_hr_verification": payload.requires_hr_verification,
-        "document_id": None,
-        "submission_notes": "",
-        "rejection_reason": "",
-        "order_index": existing_count + 1,
-        "completed_at": None,
-        "created_at": now,
-        "updated_at": now,
-    }
-    res = await db["onboarding_tasks"].insert_one(task_doc)
-    created = await db["onboarding_tasks"].find_one({"_id": res.inserted_id})
-
-    await recalculate_employee_progress(db, payload.employee_id)
-    await create_notification(
-        db,
-        user_id=emp["user_id"],
-        title="New Onboarding Task Assigned",
-        message=f"Task '{payload.title}' is due by {payload.due_date}.",
-        notif_type="task",
-        link="/employee",
-        event_key=f"task_assigned:{str(res.inserted_id)}",
+    if not payload.employee_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="employee_id is required.",
+        )
+    task = await create_custom_onboarding_task(
+        get_db(),
+        employee_id=payload.employee_id,
+        payload=payload,
+        current_user=current_user,
     )
-    await log_audit(
-        db,
-        actor_id=current_user["id"],
-        actor_email=current_user["email"],
-        actor_role=current_user["role"],
-        action="HR_ASSIGN_TASK",
-        target_type="onboarding_task",
-        target_id=str(res.inserted_id),
-        details={"employee_id": payload.employee_id, "title": payload.title},
-    )
-    return {"task": serialize_doc(created)}
+    return {"task": task}
 
 
 @router.get("/documents")

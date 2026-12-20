@@ -524,8 +524,28 @@ export default function EmployeeDashboard() {
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <p className="text-sm font-semibold text-slate-900">{task.title}</p>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                              task.assigned_by_role === 'MANAGER'
+                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                : task.assigned_by_role === 'HR' || task.assigned_by_role === 'ADMIN'
+                                  ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                  : 'bg-slate-50 text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            {task.assigned_by_role === 'MANAGER'
+                              ? `Manager Assigned${task.assigned_by_name ? ` · ${task.assigned_by_name}` : ''}`
+                              : task.assigned_by_role === 'HR' || task.assigned_by_role === 'ADMIN'
+                                ? `${task.assigned_by_role} Assigned`
+                                : 'Standard Onboarding'}
+                          </span>
                           <StatusBadge value={task.priority} />
                           <StatusBadge value={task.status} />
+                          {task.is_overdue && (
+                            <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-semibold">
+                              Overdue
+                            </span>
+                          )}
                           {task.requires_hr_verification && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[11px] font-medium">
                               <ShieldAlert className="w-3 h-3" /> HR Verification Required

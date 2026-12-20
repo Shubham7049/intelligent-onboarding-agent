@@ -1,13 +1,18 @@
 """Manager-only routes strictly scoped to employees assigned to the current manager."""
 
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.db import get_db
 from app.deps import parse_object_id, require_roles
-from app.models import serialize_doc
-from app.services.onboarding import redact_employee_for_role
+from app.models import CreateTaskRequest, serialize_doc
+from app.services.onboarding import (
+    create_custom_onboarding_task,
+    enrich_task_metadata,
+    redact_employee_for_role,
+)
 
 router = APIRouter(
     prefix="/manager",
@@ -36,6 +41,7 @@ async def get_assigned_employees(
         else []
     )
 
+    today = datetime.now(timezone.utc).date().isoformat()
     results = []
     for emp in employees:
         item = redact_employee_for_role(serialize_doc(emp), "MANAGER")
@@ -48,6 +54,12 @@ async def get_assigned_employees(
             "total": len(e_tasks),
             "completed": sum(1 for t in e_tasks if t.get("status") == "completed"),
             "pending": sum(1 for t in e_tasks if t.get("status") != "completed"),
+            "overdue": sum(
+                1
+                for t in e_tasks
+                if t.get("status") != "completed" and str(t.get("due_date") or "")[:10] < today
+            ),
+            "manager_assigned": sum(1 for t in e_tasks if t.get("assigned_by_role") == "MANAGER"),
         }
         approved_docs = sum(1 for d in e_docs if d.get("status") == "approved")
         total_docs = len(e_docs)
@@ -80,12 +92,12 @@ async def get_assigned_employee_detail(
             detail="You may only view employees assigned to you.",
         )
 
-    tasks = await db["onboarding_tasks"].find({"employee_id": employee_id}).sort("due_date", 1).to_list(length=200)
+    tasks = await db["onboarding_tasks"].find({"employee_id": employee_id}).sort("order_index", 1).to_list(length=200)
     docs = await db["documents"].find({"employee_id": employee_id}).sort("created_at", -1).to_list(length=200)
 
     return {
         "employee": redact_employee_for_role(serialize_doc(emp), "MANAGER"),
-        "tasks": [serialize_doc(t, exclude={"submission_notes"}) for t in tasks],
+        "tasks": [enrich_task_metadata(serialize_doc(t, exclude={"submission_notes"})) for t in tasks],
         "documents": [
             {
                 "id": str(d["_id"]),
@@ -97,6 +109,21 @@ async def get_assigned_employee_detail(
             for d in docs
         ],
     }
+
+
+@router.post("/employees/{employee_id}/tasks", status_code=status.HTTP_201_CREATED)
+async def assign_task_to_direct_report(
+    employee_id: str,
+    payload: CreateTaskRequest,
+    current_user: dict[str, Any] = Depends(require_roles("MANAGER")),
+) -> dict[str, Any]:
+    task = await create_custom_onboarding_task(
+        get_db(),
+        employee_id=employee_id,
+        payload=payload,
+        current_user=current_user,
+    )
+    return {"task": task}
 
 
 @router.get("/progress")
@@ -127,6 +154,7 @@ async def get_team_progress(
         else []
     )
 
+    today = datetime.now(timezone.utc).date().isoformat()
     members = []
     for e in employees:
         eid = str(e["_id"])
@@ -144,6 +172,11 @@ async def get_team_progress(
                 "onboarding_status": e.get("onboarding_status", "not_started"),
                 "onboarding_progress": e.get("onboarding_progress", 0),
                 "pending_tasks": sum(1 for t in e_tasks if t.get("status") != "completed"),
+                "overdue_tasks": sum(
+                    1
+                    for t in e_tasks
+                    if t.get("status") != "completed" and str(t.get("due_date") or "")[:10] < today
+                ),
                 "total_tasks": len(e_tasks),
                 "doc_approved": sum(1 for d in e_docs if d.get("status") == "approved"),
                 "doc_total": len(e_docs),
@@ -187,7 +220,7 @@ async def get_pending_activities(
 
     pending_tasks = []
     for t in pending_tasks_raw:
-        item = serialize_doc(t, exclude={"submission_notes"})
+        item = enrich_task_metadata(serialize_doc(t, exclude={"submission_notes"}))
         emp = emp_map.get(item.get("employee_id", ""))
         item["employee_name"] = emp["full_name"] if emp else "Unknown"
         pending_tasks.append(item)

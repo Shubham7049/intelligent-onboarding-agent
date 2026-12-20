@@ -20,6 +20,7 @@ from app.services.agent_tools import (
     query_document_status,
     query_employee_details,
     query_employee_statistics,
+    query_manager_assigned_tasks,
     query_onboarding_status,
     query_pending_tasks,
     query_policy_acknowledgements,
@@ -71,7 +72,8 @@ def _role_system_prompt(current_user: dict[str, Any]) -> str:
         "Use get_company_policies for company policy content questions, get_policy_acknowledgements "
         "to check whether company policies have been read and acknowledged, get_document_status to check "
         "pending/approved/rejected documents and exact rejection reasons, get_pending_tasks to check remaining tasks, "
-        "and get_onboarding_status / get_employee_details to check bank details submission status (masked only) "
+        "get_manager_assigned_tasks for managers tracking custom assigned tasks, completion by employee name, overdue tasks, "
+        "and follow-ups, and get_onboarding_status / get_employee_details to check bank details submission status (masked only) "
         "and overall onboarding progress. "
         "Never reveal unmasked bank account numbers, passwords, tokens, or secrets, and never invent policies or data. "
         "When answering from get_company_policies, always cite the exact source policy title(s). "
@@ -222,11 +224,42 @@ async def _fallback_without_groq(
                     + bank_line
                 )
     elif role == "MANAGER":
-        if is_task_intent:
-            task_res = await query_pending_tasks(db, current_user)
-            tools_used.append("get_pending_tasks")
+        is_mgr_task_q = any(
+            w in q
+            for w in (
+                "assigned",
+                "overdue",
+                "follow-up",
+                "follow up",
+                "environment",
+                "completed",
+                "pending",
+                "task",
+            )
+        )
+        if is_mgr_task_q or not is_status_intent:
+            mgr_tasks = await query_manager_assigned_tasks(
+                db,
+                current_user,
+                overdue_only=("overdue" in q and "assigned" not in q),
+                include_completed=True,
+                manager_assigned_only=("assigned to" in q or "i assigned" in q),
+            )
+            tools_used.append("get_manager_assigned_tasks")
+            follow_ups = [
+                f"{f['employee_name']} ({f['pending_tasks']} pending, {f['overdue_tasks']} overdue)"
+                for f in mgr_tasks.get("employees_needing_follow_up", [])
+            ]
+            task_lines = [
+                f"{t['employee_name']}: {t['title']} [{t['status']}, due {t['due_date']}{' OVERDUE' if t['is_overdue'] else ''}]"
+                for t in mgr_tasks.get("tasks", [])[:15]
+            ]
             sections.append(
-                f"Pending team tasks: {task_res.get('pending_count', 0)} across {', '.join(task_res.get('employees_with_incomplete_tasks', [])) or 'no employees'}."
+                f"Manager Team Tasks — {mgr_tasks.get('total_tasks', 0)} total "
+                f"({mgr_tasks.get('manager_assigned_count', 0)} manager-assigned, "
+                f"{mgr_tasks.get('pending_count', 0)} pending, {mgr_tasks.get('overdue_count', 0)} overdue). "
+                f"Follow-up needed: {', '.join(follow_ups) or 'None'}.\n"
+                + ("\n".join(task_lines) if task_lines else "No tasks found.")
             )
         if is_status_intent or is_doc_intent:
             team_res = await query_team_onboarding_status(db, current_user)

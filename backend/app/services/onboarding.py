@@ -115,6 +115,9 @@ async def generate_default_onboarding_tasks(
         doc = {
             "employee_id": employee_id,
             "assigned_by": assigned_by,
+            "assigned_by_role": "SYSTEM",
+            "assigned_by_name": "Onboarding Checklist",
+            "is_custom": False,
             "title": template["title"],
             "description": template["description"],
             "category": template["category"],
@@ -643,3 +646,141 @@ async def sync_policy_acknowledgement_task(
         "all_acknowledged": all_acknowledged,
         "pending_policies": pending_policies,
     }
+
+
+STANDARD_TASK_TYPES = {"personal_info", "document", "bank_details", "policy_ack"}
+
+
+def enrich_task_metadata(task_dict: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Attach task_origin, assigner attribution, and is_overdue flag with backward compatibility for legacy tasks."""
+    if task_dict is None:
+        return None
+    item = dict(task_dict)
+    due = str(item.get("due_date") or "")[:10]
+    today = datetime.now(timezone.utc).date().isoformat()
+    item["is_overdue"] = bool(due and due < today and item.get("status") != "completed")
+
+    role = item.get("assigned_by_role")
+    if not role:
+        is_std = item.get("task_type") in STANDARD_TASK_TYPES and int(item.get("order_index") or 0) <= 6
+        role = "SYSTEM" if is_std else "HR"
+        item["assigned_by_role"] = role
+
+    if "is_custom" not in item:
+        item["is_custom"] = role != "SYSTEM"
+
+    if not item.get("assigned_by_name"):
+        item["assigned_by_name"] = "Onboarding Checklist" if role == "SYSTEM" else role.title()
+
+    if role == "MANAGER":
+        item["task_origin"] = "manager_custom"
+    elif role == "HR":
+        item["task_origin"] = "hr_custom"
+    elif role == "ADMIN":
+        item["task_origin"] = "admin_custom"
+    else:
+        item["task_origin"] = "standard"
+    return item
+
+
+async def create_custom_onboarding_task(
+    db: Any,
+    *,
+    employee_id: str,
+    payload: Any,
+    current_user: dict[str, Any],
+) -> dict[str, Any]:
+    """Create a custom onboarding task with strict HR/Admin/Manager authorization."""
+    role = current_user.get("role")
+    if role not in {"HR", "ADMIN", "MANAGER"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not permitted to assign onboarding tasks.",
+        )
+
+    emp_oid = parse_object_id(employee_id, "employee ID")
+    emp = await db["employees"].find_one({"_id": emp_oid})
+    if not emp:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
+
+    if role == "MANAGER" and emp.get("manager_id") != current_user["id"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Managers can only assign onboarding tasks to directly assigned employees.",
+        )
+
+    now = datetime.now(timezone.utc)
+    existing_count = await db["onboarding_tasks"].count_documents({"employee_id": employee_id})
+    actor_name = current_user.get("full_name") or role
+
+    # Managers cannot create document verification tasks or bypass HR controls
+    task_type = "manager_custom" if role == "MANAGER" else (payload.task_type or "general")
+    doc_type = None if role == "MANAGER" else payload.doc_type
+    requires_hr = False if role == "MANAGER" else bool(payload.requires_hr_verification)
+
+    task_doc = {
+        "employee_id": employee_id,
+        "assigned_by": current_user["id"],
+        "assigned_by_role": role,
+        "assigned_by_name": actor_name,
+        "is_custom": True,
+        "title": payload.title.strip(),
+        "description": payload.description.strip(),
+        "category": payload.category.strip() or "General",
+        "priority": payload.priority,
+        "status": "pending",
+        "due_date": payload.due_date.strip(),
+        "task_type": task_type,
+        "doc_type": doc_type,
+        "requires_hr_verification": requires_hr,
+        "document_id": None,
+        "submission_notes": "",
+        "rejection_reason": "",
+        "order_index": existing_count + 1,
+        "completed_at": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    res = await db["onboarding_tasks"].insert_one(task_doc)
+    task_id = str(res.inserted_id)
+    await recalculate_employee_progress(db, employee_id)
+
+    notif_title = (
+        "New Manager Onboarding Task Assigned"
+        if role == "MANAGER"
+        else "New Onboarding Task Assigned"
+    )
+    notif_msg = (
+        f"Your manager ({actor_name}) assigned '{task_doc['title']}' ({task_doc['category']}) due by {task_doc['due_date']}."
+        if role == "MANAGER"
+        else f"Task '{task_doc['title']}' is due by {task_doc['due_date']}."
+    )
+    await create_notification(
+        db,
+        user_id=emp["user_id"],
+        title=notif_title,
+        message=notif_msg,
+        notif_type="task",
+        link="/employee",
+        event_key=f"task_assigned:{task_id}",
+    )
+
+    await log_audit(
+        db,
+        actor_id=current_user["id"],
+        actor_email=current_user["email"],
+        actor_role=role,
+        action="MANAGER_ASSIGN_TASK" if role == "MANAGER" else f"{role}_ASSIGN_TASK",
+        target_type="onboarding_task",
+        target_id=task_id,
+        details={
+            "employee_id": employee_id,
+            "title": task_doc["title"],
+            "category": task_doc["category"],
+            "priority": task_doc["priority"],
+            "due_date": task_doc["due_date"],
+        },
+    )
+
+    created = await db["onboarding_tasks"].find_one({"_id": res.inserted_id})
+    return enrich_task_metadata(serialize_doc(created))

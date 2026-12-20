@@ -179,15 +179,33 @@ class AcknowledgePolicyRequest(BaseModel):
 
 
 class CreateTaskRequest(BaseModel):
-    employee_id: str
+    employee_id: str | None = Field(default=None, max_length=64)
     title: str = Field(min_length=2, max_length=150)
     description: str = Field(default="", max_length=1000)
     category: str = Field(default="General", max_length=60)
-    priority: str = Field(default="medium", pattern="^(low|medium|high)$")
+    priority: str = Field(default="medium")
     due_date: str = Field(min_length=4, max_length=32)
     task_type: str = Field(default="general", max_length=40)
     doc_type: str | None = Field(default=None, max_length=60)
     requires_hr_verification: bool = False
+
+    @field_validator("priority")
+    @classmethod
+    def normalize_priority(cls, v: str) -> str:
+        norm = v.strip().lower()
+        if norm not in {"low", "medium", "high"}:
+            raise ValueError("Priority must be 'low', 'medium', or 'high'.")
+        return norm
+
+    @field_validator("due_date")
+    @classmethod
+    def validate_due_date(cls, v: str) -> str:
+        cleaned = v.strip()[:10]
+        try:
+            datetime.strptime(cleaned, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError("Due date must be in YYYY-MM-DD format.") from exc
+        return cleaned
 
 
 class UpdateTaskStatusRequest(BaseModel):

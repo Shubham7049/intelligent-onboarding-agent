@@ -12,6 +12,8 @@ from app.services.audit import create_notification, log_audit, recalculate_emplo
 from app.services.onboarding import (
     _canonical_doc_type,
     check_upcoming_task_deadlines,
+    create_custom_onboarding_task,
+    enrich_task_metadata,
     sync_policy_acknowledgement_task,
 )
 
@@ -39,7 +41,7 @@ async def get_my_onboarding_tasks(
     progress = await recalculate_employee_progress(db, emp_id)
     updated_emp = await db["employees"].find_one({"_id": emp["_id"]})
     return {
-        "tasks": [serialize_doc(t) for t in tasks],
+        "tasks": [enrich_task_metadata(serialize_doc(t)) for t in tasks],
         "onboarding_progress": progress,
         "onboarding_status": (updated_emp or emp).get("onboarding_status", "not_started"),
     }
@@ -75,7 +77,12 @@ async def get_employee_onboarding_tasks(
         .to_list(length=500)
     )
     return {
-        "tasks": [serialize_doc(t) for t in tasks],
+        "tasks": [
+            enrich_task_metadata(
+                serialize_doc(t, exclude={"submission_notes"} if role == "MANAGER" else None)
+            )
+            for t in tasks
+        ],
         "onboarding_progress": emp.get("onboarding_progress", 0),
     }
 
@@ -84,52 +91,15 @@ async def get_employee_onboarding_tasks(
 async def create_onboarding_task_for_employee(
     employee_id: str,
     payload: CreateTaskRequest,
-    current_user: dict[str, Any] = Depends(require_roles("HR", "ADMIN")),
+    current_user: dict[str, Any] = Depends(require_roles("HR", "ADMIN", "MANAGER")),
 ) -> dict[str, Any]:
-    db = get_db()
-    emp_oid = parse_object_id(employee_id, "employee ID")
-    emp = await db["employees"].find_one({"_id": emp_oid})
-    if not emp:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
-
-    now = datetime.now(timezone.utc)
-    existing_count = await db["onboarding_tasks"].count_documents({"employee_id": employee_id})
-    task_doc = {
-        "employee_id": employee_id,
-        "assigned_by": current_user["id"],
-        "title": payload.title.strip(),
-        "description": payload.description.strip(),
-        "category": payload.category.strip() or "General",
-        "priority": payload.priority,
-        "status": "pending",
-        "due_date": payload.due_date.strip(),
-        "task_type": payload.task_type,
-        "doc_type": payload.doc_type,
-        "requires_hr_verification": payload.requires_hr_verification,
-        "document_id": None,
-        "submission_notes": "",
-        "rejection_reason": "",
-        "order_index": existing_count + 1,
-        "completed_at": None,
-        "created_at": now,
-        "updated_at": now,
-    }
-    res = await db["onboarding_tasks"].insert_one(task_doc)
-    task_id = str(res.inserted_id)
-    await recalculate_employee_progress(db, employee_id)
-
-    await create_notification(
-        db,
-        user_id=emp["user_id"],
-        title="New Onboarding Task Assigned",
-        message=f"Task '{payload.title.strip()}' is due by {payload.due_date}.",
-        notif_type="task",
-        link="/employee",
-        event_key=f"task_assigned:{task_id}",
+    task = await create_custom_onboarding_task(
+        get_db(),
+        employee_id=employee_id,
+        payload=payload,
+        current_user=current_user,
     )
-
-    created = await db["onboarding_tasks"].find_one({"_id": res.inserted_id})
-    return {"task": serialize_doc(created)}
+    return {"task": task}
 
 
 async def _update_task_handler(
@@ -230,7 +200,7 @@ async def _update_task_handler(
         target_id=task_id,
         details={"status": payload.status, "onboarding_progress": new_progress},
     )
-    return {"task": serialize_doc(updated_task), "onboarding_progress": new_progress}
+    return {"task": enrich_task_metadata(serialize_doc(updated_task)), "onboarding_progress": new_progress}
 
 
 @router.put("/tasks/{task_id}")
@@ -284,4 +254,4 @@ async def update_task_submission_notes(
         {"$set": {"submission_notes": cleaned_note, "updated_at": now}},
     )
     updated = await db["onboarding_tasks"].find_one({"_id": task_oid})
-    return {"task": serialize_doc(updated)}
+    return {"task": enrich_task_metadata(serialize_doc(updated))}

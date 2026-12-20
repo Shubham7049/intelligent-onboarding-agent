@@ -30,6 +30,7 @@ TOOL_ACTIVITY_MESSAGES = {
     "get_employee_statistics": "Fetching onboarding and system statistics...",
     "get_company_policies": "Searching published company policies...",
     "get_policy_acknowledgements": "Checking company policy acknowledgement status...",
+    "get_manager_assigned_tasks": "Checking manager-assigned onboarding tasks...",
 }
 
 
@@ -690,6 +691,9 @@ async def query_team_onboarding_status(
         e_docs = [d for d in docs if d.get("employee_id") == eid]
         approved_docs = sum(1 for d in e_docs if d.get("status") == "approved")
         total_docs = len(e_docs)
+        pending_count = sum(1 for t in e_tasks if t.get("status") != "completed")
+        overdue_count = sum(1 for t in e_tasks if _is_overdue(t.get("due_date"), t.get("status")))
+        mgr_assigned = sum(1 for t in e_tasks if t.get("assigned_by_role") == "MANAGER")
         members.append(
             {
                 "employee_id": eid,
@@ -700,7 +704,10 @@ async def query_team_onboarding_status(
                 "is_upcoming_joiner": is_upcoming,
                 "onboarding_status": e.get("onboarding_status", "not_started"),
                 "onboarding_progress": e.get("onboarding_progress", 0),
-                "pending_tasks": sum(1 for t in e_tasks if t.get("status") != "completed"),
+                "pending_tasks": pending_count,
+                "overdue_tasks": overdue_count,
+                "manager_assigned_tasks": mgr_assigned,
+                "needs_follow_up": overdue_count > 0 or pending_count > 0,
                 "completed_tasks": sum(1 for t in e_tasks if t.get("status") == "completed"),
                 "total_tasks": len(e_tasks),
                 "doc_approved": approved_docs,
@@ -1010,6 +1017,125 @@ async def query_policy_acknowledgements(
     }
 
 
+class ManagerAssignedTasksInput(BaseModel):
+    employee_name: str | None = Field(
+        default=None,
+        max_length=120,
+        description="Optional employee name or partial name (e.g. 'Jordan') to filter assigned team tasks.",
+    )
+    overdue_only: bool = Field(
+        default=False,
+        description="Set true to return only overdue tasks.",
+    )
+    include_completed: bool = Field(
+        default=True,
+        description="Include completed tasks as well as pending tasks so completion questions can be answered.",
+    )
+    manager_assigned_only: bool = Field(
+        default=False,
+        description="Set true to return only custom tasks assigned by a Manager.",
+    )
+
+
+async def query_manager_assigned_tasks(
+    db: Any,
+    current_user: dict[str, Any],
+    *,
+    employee_name: str | None = None,
+    overdue_only: bool = False,
+    include_completed: bool = True,
+    manager_assigned_only: bool = False,
+) -> dict[str, Any]:
+    """Query onboarding tasks (pending, overdue, and completed) for a Manager's direct reports or HR."""
+    role = current_user.get("role")
+    if role not in {"MANAGER", "HR"}:
+        return {
+            "authorized": False,
+            "error": "Access denied: team task tracking is restricted to Managers and HR.",
+        }
+
+    emp_query: dict[str, Any] = {"manager_id": current_user["id"]} if role == "MANAGER" else {}
+    assigned_emps = await db["employees"].find(emp_query).sort("full_name", 1).to_list(length=500)
+
+    if employee_name and employee_name.strip():
+        q = employee_name.strip().lower()
+        assigned_emps = [e for e in assigned_emps if q in (e.get("full_name") or "").lower()]
+
+    emp_map = {str(e["_id"]): e for e in assigned_emps}
+    emp_ids = list(emp_map.keys())
+    if not emp_ids:
+        return {
+            "authorized": True,
+            "total_tasks": 0,
+            "manager_assigned_count": 0,
+            "overdue_count": 0,
+            "employees_needing_follow_up": [],
+            "tasks": [],
+        }
+
+    task_query: dict[str, Any] = {"employee_id": {"$in": emp_ids}}
+    if manager_assigned_only:
+        task_query["assigned_by_role"] = "MANAGER"
+    if not include_completed:
+        task_query["status"] = {"$ne": "completed"}
+
+    raw_tasks = await db["onboarding_tasks"].find(task_query).sort("due_date", 1).to_list(length=1000)
+
+    items = []
+    follow_up_map: dict[str, dict[str, Any]] = {}
+    for t in raw_tasks:
+        due = (t.get("due_date") or "")[:10]
+        status_val = t.get("status", "pending")
+        overdue = _is_overdue(due, status_val)
+        if overdue_only and not overdue:
+            continue
+
+        eid = t.get("employee_id", "")
+        emp = emp_map.get(eid, {})
+        emp_full = emp.get("full_name", "Unknown")
+        comp_at = t.get("completed_at")
+        items.append(
+            {
+                "task_id": str(t["_id"]),
+                "employee_id": eid,
+                "employee_name": emp_full,
+                "title": t.get("title"),
+                "category": t.get("category"),
+                "priority": t.get("priority"),
+                "status": status_val,
+                "due_date": due,
+                "is_overdue": overdue,
+                "assigned_by_role": t.get("assigned_by_role", "SYSTEM"),
+                "assigned_by_name": t.get("assigned_by_name", ""),
+                "completed_at": comp_at.isoformat() if isinstance(comp_at, datetime) else comp_at,
+            }
+        )
+        if status_val != "completed":
+            entry = follow_up_map.setdefault(
+                emp_full,
+                {"employee_name": emp_full, "pending_tasks": 0, "overdue_tasks": 0},
+            )
+            entry["pending_tasks"] += 1
+            if overdue:
+                entry["overdue_tasks"] += 1
+
+    follow_up_list = sorted(
+        follow_up_map.values(),
+        key=lambda x: (-x["overdue_tasks"], -x["pending_tasks"], x["employee_name"]),
+    )
+
+    return {
+        "authorized": True,
+        "total_tasks": len(items),
+        "manager_assigned_count": sum(1 for i in items if i["assigned_by_role"] == "MANAGER"),
+        "completed_count": sum(1 for i in items if i["status"] == "completed"),
+        "pending_count": sum(1 for i in items if i["status"] != "completed"),
+        "overdue_count": sum(1 for i in items if i["is_overdue"]),
+        "employees_needing_follow_up": follow_up_list,
+        "tasks": items[:60],
+    }
+
+
 def build_authorized_tools(db: Any, current_user: dict[str, Any]) -> list[Any]:
     """Build the 6 required LangChain tools + policy search bound to the authenticated user."""
 
@@ -1091,6 +1217,24 @@ def build_authorized_tools(db: Any, current_user: dict[str, Any]) -> list[Any]:
         res = await query_policy_acknowledgements(db, current_user, employee_id=employee_id)
         return json.dumps(res, ensure_ascii=False)
 
+    @tool("get_manager_assigned_tasks", args_schema=ManagerAssignedTasksInput)
+    async def get_manager_assigned_tasks(
+        employee_name: str | None = None,
+        overdue_only: bool = False,
+        include_completed: bool = True,
+        manager_assigned_only: bool = False,
+    ) -> str:
+        """Retrieve onboarding tasks (pending, overdue, and completed) and follow-up needs for a Manager's directly assigned employees. Supports filtering by employee name (e.g. Jordan) and overdue status."""
+        res = await query_manager_assigned_tasks(
+            db,
+            current_user,
+            employee_name=employee_name,
+            overdue_only=overdue_only,
+            include_completed=include_completed,
+            manager_assigned_only=manager_assigned_only,
+        )
+        return json.dumps(res, ensure_ascii=False)
+
     return [
         get_employee_details,
         get_onboarding_status,
@@ -1100,4 +1244,5 @@ def build_authorized_tools(db: Any, current_user: dict[str, Any]) -> list[Any]:
         get_employee_statistics,
         get_company_policies,
         get_policy_acknowledgements,
+        get_manager_assigned_tasks,
     ]

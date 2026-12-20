@@ -17,6 +17,7 @@ from app.models import (
 from app.services.audit import create_notification, log_audit, recalculate_employee_progress
 from app.services.onboarding import (
     create_employee_with_account,
+    enrich_task_metadata,
     hash_sensitive_value,
     mask_account_number,
     recompute_doc_task_status,
@@ -415,7 +416,7 @@ async def get_employee_detail_endpoint(
     )
     if role == "MANAGER":
         safe_tasks = [
-            serialize_doc(t, exclude={"submission_notes"})
+            enrich_task_metadata(serialize_doc(t, exclude={"submission_notes"}))
             for t in tasks
         ]
         safe_docs = [
@@ -457,7 +458,7 @@ async def get_employee_detail_endpoint(
 
     return {
         "employee": enriched,
-        "tasks": [serialize_doc(t) for t in tasks],
+        "tasks": [enrich_task_metadata(serialize_doc(t)) for t in tasks],
         "documents": [serialize_doc(d, exclude={"stored_path"}) for d in docs],
         "policy_acknowledgements": policy_acks,
     }

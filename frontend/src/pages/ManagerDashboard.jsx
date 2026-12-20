@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BarChart3, Bot, Clock, Eye, Users } from 'lucide-react';
+import {
+  AlertTriangle,
+  BarChart3,
+  Bot,
+  CheckCircle2,
+  ClipboardPlus,
+  Clock,
+  Eye,
+  Users,
+} from 'lucide-react';
 import apiClient, { extractErrorMessage } from '../api/client';
 import AIAssistantPanel from '../components/AIAssistantPanel';
+import AssignTaskModal from '../components/AssignTaskModal';
 import Layout from '../components/Layout';
 import LoadingState from '../components/LoadingState';
 import StatCard from '../components/StatCard';
@@ -20,8 +30,11 @@ export default function ManagerDashboard() {
   const [progress, setProgress] = useState(null);
   const [pending, setPending] = useState({ pending_tasks: [], pending_documents: [] });
   const [selectedDetail, setSelectedDetail] = useState(null);
+  const [taskHistoryFilter, setTaskHistoryFilter] = useState('all');
+  const [assignModalOpen, setAssignModalOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [feedback, setFeedback] = useState('');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -49,17 +62,25 @@ export default function ManagerDashboard() {
   const inspectEmployee = async (empId) => {
     setError('');
     try {
-      const { data } = await apiClient.get(`/employees/${empId}`);
+      const { data } = await apiClient.get(`/manager/employees/${empId}`);
       setSelectedDetail(data);
     } catch (err) {
       setError(extractErrorMessage(err, 'Unable to load assigned employee details.'));
     }
   };
 
+  const handleTaskAssigned = async (task) => {
+    setFeedback(`Assigned custom onboarding task "${task.title}" to ${selectedDetail?.employee?.full_name || 'employee'}.`);
+    await loadData();
+    if (selectedDetail?.employee?.id) {
+      await inspectEmployee(selectedDetail.employee.id);
+    }
+  };
+
   return (
     <Layout
       title="Manager Team Hub"
-      subtitle="Monitor onboarding progress, pending tasks, and document verification for assigned direct reports"
+      subtitle="Monitor onboarding progress, assign custom team tasks, and track pending or overdue activities"
       navItems={NAV_ITEMS}
       activeTab={activeTab}
       onTabChange={setActiveTab}
@@ -67,6 +88,12 @@ export default function ManagerDashboard() {
       {error && (
         <div className="mb-4 rounded-lg bg-rose-50 border border-rose-200 px-4 py-3 text-sm text-rose-700">
           {error}
+        </div>
+      )}
+      {feedback && (
+        <div className="mb-4 rounded-lg bg-emerald-50 border border-emerald-200 px-4 py-3 text-sm text-emerald-700 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{feedback}</span>
         </div>
       )}
 
@@ -144,6 +171,11 @@ export default function ManagerDashboard() {
                         </td>
                         <td className="py-3 font-medium text-amber-700">
                           {emp.task_stats.pending} pending
+                          {emp.task_stats.overdue > 0 && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 text-[10px] font-semibold">
+                              {emp.task_stats.overdue} overdue
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 text-slate-700">
                           {emp.document_stats.approved}/{emp.document_stats.total} verified (
@@ -205,29 +237,105 @@ export default function ManagerDashboard() {
           </div>
 
           <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm h-fit">
-            <h2 className="text-sm font-semibold text-slate-900 mb-3">Employee Onboarding Detail</h2>
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <h2 className="text-sm font-semibold text-slate-900">Employee Onboarding Detail</h2>
+              {selectedDetail && (
+                <button
+                  type="button"
+                  onClick={() => setAssignModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold"
+                >
+                  <ClipboardPlus className="w-3.5 h-3.5" /> Assign Task
+                </button>
+              )}
+            </div>
             {!selectedDetail ? (
               <p className="text-xs text-slate-500">
-                Select an assigned employee to view their tasks and document status.
+                Select an assigned employee to view their tasks, assign custom tasks, or review progress.
               </p>
             ) : (
               <div className="space-y-4 text-xs">
-                <div className="pb-3 border-b border-slate-100">
-                  <p className="text-sm font-bold text-slate-900">{selectedDetail.employee.full_name}</p>
-                  <p className="text-slate-500">
-                    {selectedDetail.employee.designation || selectedDetail.employee.job_title} ·{' '}
-                    {selectedDetail.employee.department}
-                  </p>
+                <div className="pb-3 border-b border-slate-100 flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-bold text-slate-900">{selectedDetail.employee.full_name}</p>
+                    <p className="text-slate-500">
+                      {selectedDetail.employee.designation || selectedDetail.employee.job_title} ·{' '}
+                      {selectedDetail.employee.department}
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-sm font-bold text-indigo-600">
+                      {selectedDetail.employee.onboarding_progress}%
+                    </p>
+                    <StatusBadge value={selectedDetail.employee.onboarding_status} />
+                  </div>
                 </div>
                 <div>
-                  <p className="font-semibold text-slate-700 mb-2">Tasks ({selectedDetail.tasks.length})</p>
-                  <div className="space-y-2">
-                    {selectedDetail.tasks.map((t) => (
-                      <div key={t.id} className="p-2.5 rounded-lg bg-slate-50 flex justify-between gap-2">
-                        <span className="font-medium text-slate-800">{t.title}</span>
-                        <StatusBadge value={t.status} />
-                      </div>
-                    ))}
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <p className="font-semibold text-slate-700">
+                      Tasks &amp; History ({selectedDetail.tasks.length})
+                    </p>
+                    <select
+                      value={taskHistoryFilter}
+                      onChange={(e) => setTaskHistoryFilter(e.target.value)}
+                      className="px-2 py-1 rounded border border-slate-300 text-[11px] bg-white"
+                      aria-label="Filter employee tasks"
+                    >
+                      <option value="all">All Tasks</option>
+                      <option value="manager">Manager Assigned</option>
+                      <option value="pending">Pending / Overdue</option>
+                      <option value="completed">Completed History</option>
+                    </select>
+                  </div>
+                  <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                    {selectedDetail.tasks
+                      .filter((t) => {
+                        if (taskHistoryFilter === 'manager') return t.assigned_by_role === 'MANAGER';
+                        if (taskHistoryFilter === 'pending') return t.status !== 'completed';
+                        if (taskHistoryFilter === 'completed') return t.status === 'completed';
+                        return true;
+                      })
+                      .map((t) => (
+                        <div key={t.id} className="p-2.5 rounded-lg bg-slate-50 border border-slate-100 space-y-1">
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="font-semibold text-slate-800">{t.title}</span>
+                            <StatusBadge value={t.status} />
+                          </div>
+                          {t.description && (
+                            <p className="text-[11px] text-slate-600 line-clamp-2">{t.description}</p>
+                          )}
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                            <span
+                              className={`px-1.5 py-0.5 rounded font-medium ${
+                                t.assigned_by_role === 'MANAGER'
+                                  ? 'bg-indigo-100 text-indigo-800'
+                                  : t.assigned_by_role === 'HR'
+                                    ? 'bg-purple-100 text-purple-800'
+                                    : 'bg-slate-200 text-slate-700'
+                              }`}
+                            >
+                              {t.assigned_by_role === 'MANAGER'
+                                ? 'Manager Assigned'
+                                : t.assigned_by_role === 'HR'
+                                  ? 'HR Assigned'
+                                  : 'Standard'}
+                            </span>
+                            <span className="text-slate-500">
+                              {t.category} · Due {t.due_date}
+                            </span>
+                            {t.is_overdue && (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-semibold">
+                                <AlertTriangle className="w-2.5 h-2.5" /> Overdue
+                              </span>
+                            )}
+                            {t.status === 'completed' && t.completed_at && (
+                              <span className="text-emerald-700">
+                                Completed {new Date(t.completed_at).toLocaleDateString()}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      ))}
                   </div>
                 </div>
                 <div>
@@ -263,11 +371,28 @@ export default function ManagerDashboard() {
             ) : (
               <div className="space-y-3">
                 {pending.pending_tasks.map((t) => (
-                  <div key={t.id} className="p-3 rounded-lg border border-slate-200 flex justify-between gap-3">
+                  <div
+                    key={t.id}
+                    className={`p-3 rounded-lg border flex justify-between gap-3 ${
+                      t.is_overdue ? 'border-rose-200 bg-rose-50/30' : 'border-slate-200'
+                    }`}
+                  >
                     <div>
-                      <p className="text-xs font-semibold text-slate-900">{t.title}</p>
-                      <p className="text-[11px] text-slate-500">
-                        {t.employee_name} · Due {t.due_date}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="text-xs font-semibold text-slate-900">{t.title}</p>
+                        {t.assigned_by_role === 'MANAGER' && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-medium">
+                            Manager Task
+                          </span>
+                        )}
+                        {t.is_overdue && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-semibold">
+                            <AlertTriangle className="w-2.5 h-2.5" /> Overdue
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        {t.employee_name} · {t.category} · Due {t.due_date}
                       </p>
                     </div>
                     <StatusBadge value={t.status} />
@@ -301,6 +426,13 @@ export default function ManagerDashboard() {
           </div>
         </div>
       )}
+
+      <AssignTaskModal
+        open={assignModalOpen}
+        employee={selectedDetail?.employee}
+        onClose={() => setAssignModalOpen(false)}
+        onAssigned={handleTaskAssigned}
+      />
     </Layout>
   );
 }
