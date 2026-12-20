@@ -19,6 +19,8 @@ test('all expected pages and components exist', () => {
     'components/StatCard.jsx',
     'components/ConfirmDialog.jsx',
     'components/EmployeeManagementPanel.jsx',
+    'components/PersonalInfoFormPanel.jsx',
+    'components/BankDetailsFormPanel.jsx',
     'components/AIAssistantPanel.jsx',
     'pages/LoginPage.jsx',
     'pages/SetupPasswordPage.jsx',

@@ -3,13 +3,17 @@
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
 
 from app.db import get_db
 from app.deps import get_current_user, parse_object_id, require_roles
 from app.models import CreateTaskRequest, UpdateTaskStatusRequest, serialize_doc
 from app.services.audit import create_notification, log_audit, recalculate_employee_progress
-from app.services.onboarding import check_upcoming_task_deadlines
+from app.services.onboarding import (
+    _canonical_doc_type,
+    check_upcoming_task_deadlines,
+    sync_policy_acknowledgement_task,
+)
 
 router = APIRouter(prefix="/onboarding", tags=["Onboarding"])
 
@@ -159,6 +163,35 @@ async def _update_task_handler(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Please upload a document before submitting this task.",
             )
+        if task.get("task_type") == "personal_info" and payload.status == "completed":
+            if not emp.get("personal_info_submitted") and not (
+                (emp.get("address") or emp.get("current_address"))
+                and (emp.get("emergency_contact") or emp.get("emergency_contact_phone"))
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Please submit your personal information form before completing this task.",
+                )
+        if task.get("task_type") == "bank_details" and payload.status == "completed":
+            if not emp.get("bank_details_submitted"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Please submit your bank details form before completing this task.",
+                )
+            emp_docs = await db["documents"].find({"employee_id": emp_id}).to_list(length=100)
+            bank_docs = [d for d in emp_docs if _canonical_doc_type(d.get("doc_type") or "") == "bank details"]
+            if any(d.get("status") != "approved" for d in bank_docs):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Your uploaded bank proof document must be verified by HR before this task can be completed.",
+                )
+        if task.get("task_type") == "policy_ack" and payload.status == "completed":
+            policy_sync = await sync_policy_acknowledgement_task(db, employee_id=emp_id)
+            if policy_sync["published_count"] > 0 and not policy_sync["all_acknowledged"]:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Please read and explicitly acknowledge all published company policies before completing this task.",
+                )
         if payload.status == "rejected":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -216,3 +249,39 @@ async def patch_onboarding_task(
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     return await _update_task_handler(get_db(), task_id, payload, current_user)
+
+
+@router.put("/tasks/{task_id}/notes")
+async def update_task_submission_notes(
+    task_id: str,
+    submission_notes: str = Body(..., embed=True, max_length=1000),
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    db = get_db()
+    task_oid = parse_object_id(task_id, "task ID")
+    task = await db["onboarding_tasks"].find_one({"_id": task_oid})
+    if not task:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+
+    role = current_user.get("role")
+    if role == "EMPLOYEE":
+        emp = await db["employees"].find_one({"user_id": current_user["id"]})
+        if not emp or str(emp["_id"]) != task.get("employee_id"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You may only add notes to your own onboarding tasks.",
+            )
+    elif role not in {"HR", "ADMIN"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not permitted to update task notes.",
+        )
+
+    now = datetime.now(timezone.utc)
+    cleaned_note = submission_notes.strip()
+    await db["onboarding_tasks"].update_one(
+        {"_id": task_oid},
+        {"$set": {"submission_notes": cleaned_note, "updated_at": now}},
+    )
+    updated = await db["onboarding_tasks"].find_one({"_id": task_oid})
+    return {"task": serialize_doc(updated)}

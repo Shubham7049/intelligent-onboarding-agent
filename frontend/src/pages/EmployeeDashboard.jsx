@@ -7,19 +7,25 @@ import {
   ClipboardList,
   Download,
   FileUp,
+  Landmark,
   LayoutDashboard,
   RefreshCw,
+  Save,
   ShieldAlert,
+  UserCheck,
 } from 'lucide-react';
 import apiClient, { extractErrorMessage } from '../api/client';
 import AIAssistantPanel from '../components/AIAssistantPanel';
+import BankDetailsFormPanel from '../components/BankDetailsFormPanel';
 import Layout from '../components/Layout';
 import LoadingState from '../components/LoadingState';
+import PersonalInfoFormPanel from '../components/PersonalInfoFormPanel';
 import StatCard from '../components/StatCard';
 import StatusBadge from '../components/StatusBadge';
 
 const NAV_ITEMS = [
   { id: 'overview', label: 'My Onboarding', icon: LayoutDashboard },
+  { id: 'profile', label: 'Personal & Bank Info', icon: UserCheck },
   { id: 'tasks', label: 'Onboarding Checklist', icon: ClipboardList },
   { id: 'documents', label: 'Document Upload', icon: FileUp },
   { id: 'policies', label: 'Company Policies', icon: BookOpen },
@@ -33,30 +39,27 @@ export default function EmployeeDashboard() {
   const [documents, setDocuments] = useState([]);
   const [notifications, setNotifications] = useState([]);
   const [policies, setPolicies] = useState([]);
+  const [policySummary, setPolicySummary] = useState({ total: 0, acknowledged: 0, pending: 0, all_acknowledged: false });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
 
-  // Personal info edit form
-  const [personalForm, setPersonalForm] = useState({
-    phone: '',
-    location: '',
-    address: '',
-    emergency_contact: '',
-    bank_name: '',
-    bank_account_last4: '',
-  });
-  const [savingPersonal, setSavingPersonal] = useState(false);
-
   // Task submission notes
   const [taskNotes, setTaskNotes] = useState({});
+  const [savingNoteId, setSavingNoteId] = useState('');
 
-  // Document upload / re-upload state
+  // Document upload / re-upload state (supports multiple certificates)
   const [docTitle, setDocTitle] = useState('');
   const [docType, setDocType] = useState('Identity Proof');
   const [replaceDocId, setReplaceDocId] = useState(null);
-  const [docFile, setDocFile] = useState(null);
+  const [docFiles, setDocFiles] = useState([]);
+  const [docSubmissionNote, setDocSubmissionNote] = useState('');
   const [uploading, setUploading] = useState(false);
+
+  // Policy acknowledgement state
+  const [policyChecked, setPolicyChecked] = useState({});
+  const [policyNotes, setPolicyNotes] = useState({});
+  const [acknowledgingId, setAcknowledgingId] = useState('');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -69,20 +72,24 @@ export default function EmployeeDashboard() {
         apiClient.get('/notifications'),
         apiClient.get('/employee/policies'),
       ]);
-      const empData = dashRes.data.employee;
       setDashboard(dashRes.data);
-      setPersonalForm({
-        phone: empData.phone || '',
-        location: empData.location || '',
-        address: empData.address || '',
-        emergency_contact: empData.emergency_contact || '',
-        bank_name: empData.bank_name || '',
-        bank_account_last4: empData.bank_account_last4 || '',
+      const loadedTasks = taskRes.data.tasks || [];
+      setTasks(loadedTasks);
+      setTaskNotes((prev) => {
+        const next = { ...prev };
+        for (const t of loadedTasks) {
+          if (next[t.id] === undefined && t.submission_notes) {
+            next[t.id] = t.submission_notes;
+          }
+        }
+        return next;
       });
-      setTasks(taskRes.data.tasks || []);
       setDocuments(docRes.data.documents || []);
       setNotifications(notifRes.data.notifications || []);
       setPolicies(polRes.data.policies || []);
+      if (polRes.data.acknowledgement_summary) {
+        setPolicySummary(polRes.data.acknowledgement_summary);
+      }
     } catch (err) {
       setError(extractErrorMessage(err, 'Failed to load onboarding workspace.'));
     } finally {
@@ -93,22 +100,6 @@ export default function EmployeeDashboard() {
   useEffect(() => {
     loadData();
   }, [loadData]);
-
-  const handleSavePersonalInfo = async (e) => {
-    e.preventDefault();
-    setSavingPersonal(true);
-    setError('');
-    setFeedback('');
-    try {
-      await apiClient.put('/employees/me/personal-info', personalForm);
-      setFeedback('Personal and payroll information saved.');
-      await loadData();
-    } catch (err) {
-      setError(extractErrorMessage(err, 'Failed to save personal information.'));
-    } finally {
-      setSavingPersonal(false);
-    }
-  };
 
   const handleTaskStatusChange = async (taskId, newStatus) => {
     setError('');
@@ -125,29 +116,63 @@ export default function EmployeeDashboard() {
     }
   };
 
+  const handleSaveTaskNote = async (taskId) => {
+    setSavingNoteId(taskId);
+    setError('');
+    setFeedback('');
+    try {
+      await apiClient.put(`/onboarding/tasks/${taskId}/notes`, {
+        submission_notes: taskNotes[taskId] || '',
+      });
+      setFeedback('Submission note saved for HR review.');
+      await loadData();
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Failed to save submission note.'));
+    } finally {
+      setSavingNoteId('');
+    }
+  };
+
   const handleUploadDocument = async (e) => {
     e.preventDefault();
-    if (!docFile) return;
+    if (!docFiles || docFiles.length === 0) return;
     setUploading(true);
     setError('');
     setFeedback('');
     try {
-      const formData = new FormData();
-      formData.append('title', docTitle);
-      formData.append('doc_type', docType);
-      if (replaceDocId) {
-        formData.append('replace_document_id', replaceDocId);
+      const filesToSend = replaceDocId ? [docFiles[0]] : Array.from(docFiles);
+      for (let i = 0; i < filesToSend.length; i += 1) {
+        const f = filesToSend[i];
+        const baseName = f.name.replace(/\.[^/.]+$/, '');
+        const resolvedTitle =
+          filesToSend.length === 1
+            ? (docTitle.trim() || baseName || docType)
+            : docTitle.trim()
+              ? `${docTitle.trim()} — ${baseName}`
+              : baseName || `${docType} ${i + 1}`;
+        const formData = new FormData();
+        formData.append('title', resolvedTitle);
+        formData.append('doc_type', docType);
+        if (replaceDocId) {
+          formData.append('replace_document_id', replaceDocId);
+        }
+        if (docSubmissionNote.trim()) {
+          formData.append('submission_notes', docSubmissionNote.trim());
+        }
+        formData.append('file', f);
+        await apiClient.post('/documents/upload', formData);
       }
-      formData.append('file', docFile);
-      await apiClient.post('/documents/upload', formData);
       setFeedback(
         replaceDocId
-          ? `Re-uploaded "${docTitle}" for HR verification.`
-          : `Uploaded "${docTitle}" for HR verification.`
+          ? `Re-uploaded "${docTitle || docType}" for HR verification.`
+          : filesToSend.length > 1
+            ? `Uploaded ${filesToSend.length} "${docType}" documents for individual HR verification.`
+            : `Uploaded "${docTitle || docFiles[0].name}" for HR verification.`
       );
       setDocTitle('');
       setReplaceDocId(null);
-      setDocFile(null);
+      setDocFiles([]);
+      setDocSubmissionNote('');
       await loadData();
     } catch (err) {
       setError(extractErrorMessage(err, 'Document upload failed.'));
@@ -160,14 +185,46 @@ export default function EmployeeDashboard() {
     setReplaceDocId(doc.id);
     setDocTitle(doc.title);
     setDocType(doc.doc_type);
+    setDocSubmissionNote(doc.submission_notes || '');
     setActiveTab('documents');
   };
 
-  const jumpToUploadForTask = (task) => {
+  const openWorkflowForTask = (task) => {
+    if (task.task_type === 'personal_info' || task.task_type === 'bank_details') {
+      setActiveTab('profile');
+      return;
+    }
+    if (task.task_type === 'policy_ack') {
+      setActiveTab('policies');
+      return;
+    }
     setReplaceDocId(null);
-    setDocTitle(task.doc_type || task.title);
+    setDocTitle(task.doc_type === 'Educational Certificates' ? '' : (task.doc_type || task.title));
     setDocType(task.doc_type || 'Identity Proof');
     setActiveTab('documents');
+  };
+
+  const handleAcknowledgePolicy = async (policy) => {
+    if (!policyChecked[policy.id]) {
+      setError('Please check the confirmation box before acknowledging this policy.');
+      return;
+    }
+    setAcknowledgingId(policy.id);
+    setError('');
+    setFeedback('');
+    try {
+      await apiClient.post('/employee/policies/acknowledge', {
+        policy_id: policy.id,
+        acknowledged: true,
+        submission_notes: (policyNotes[policy.id] || '').trim() || undefined,
+      });
+      setFeedback(`Acknowledged "${policy.title}" (v${policy.version || 1}).`);
+      await loadData();
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Failed to acknowledge policy.'));
+    } finally {
+      setAcknowledgingId('');
+    }
   };
 
   const handleDownloadOwnDoc = async (doc) => {
@@ -206,10 +263,18 @@ export default function EmployeeDashboard() {
     }
   };
 
+  const personalTask = tasks.find((t) => t.task_type === 'personal_info');
+  const bankTask = tasks.find((t) => t.task_type === 'bank_details');
+  const bankDocs = documents.filter((d) =>
+    ['bank details', 'bank proof', 'cancelled cheque', 'bank passbook'].includes(
+      String(d.doc_type || '').toLowerCase()
+    )
+  );
+
   return (
     <Layout
       title="Employee Onboarding Portal"
-      subtitle="Complete your checklist, upload verification documents, and track HR approvals"
+      subtitle="Complete your onboarding checklist, bank details, verification documents, and policy acknowledgements"
       navItems={NAV_ITEMS}
       activeTab={activeTab}
       onTabChange={setActiveTab}
@@ -264,7 +329,7 @@ export default function EmployeeDashboard() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
             <StatCard
               title="Checklist Tasks"
               value={`${dashboard.task_summary.completed}/${dashboard.task_summary.total}`}
@@ -280,6 +345,13 @@ export default function EmployeeDashboard() {
               accent="emerald"
             />
             <StatCard
+              title="Policy Acknowledgements"
+              value={`${policySummary.acknowledged}/${policySummary.total}`}
+              subtitle={policySummary.all_acknowledged ? 'All policies signed' : `${policySummary.pending} pending`}
+              icon={BookOpen}
+              accent="indigo"
+            />
+            <StatCard
               title="Unread Notifications"
               value={notifications.filter((n) => !n.is_read).length}
               subtitle={`${notifications.length} total notifications`}
@@ -289,88 +361,72 @@ export default function EmployeeDashboard() {
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-              <h3 className="text-sm font-semibold text-slate-900 mb-3">
-                Personal &amp; Bank Information
-              </h3>
-              <form onSubmit={handleSavePersonalInfo} className="space-y-3 text-xs">
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block font-medium text-slate-600 mb-1">Phone</label>
-                    <input
-                      type="text"
-                      value={personalForm.phone}
-                      onChange={(e) => setPersonalForm({ ...personalForm, phone: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-medium text-slate-600 mb-1">Location</label>
-                    <input
-                      type="text"
-                      value={personalForm.location}
-                      onChange={(e) => setPersonalForm({ ...personalForm, location: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-600 mb-1">Residential Address</label>
-                  <input
-                    type="text"
-                    placeholder="Street, City, Postal Code"
-                    value={personalForm.address}
-                    onChange={(e) => setPersonalForm({ ...personalForm, address: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-600 mb-1">Emergency Contact</label>
-                  <input
-                    type="text"
-                    placeholder="Name & Phone Number"
-                    value={personalForm.emergency_contact}
-                    onChange={(e) =>
-                      setPersonalForm({ ...personalForm, emergency_contact: e.target.value })
-                    }
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-                  />
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block font-medium text-slate-600 mb-1">Bank Name</label>
-                    <input
-                      type="text"
-                      placeholder="e.g. HDFC / Chase"
-                      value={personalForm.bank_name}
-                      onChange={(e) => setPersonalForm({ ...personalForm, bank_name: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-medium text-slate-600 mb-1">
-                      Account Last 4 Digits
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={4}
-                      placeholder="1234"
-                      value={personalForm.bank_account_last4}
-                      onChange={(e) =>
-                        setPersonalForm({ ...personalForm, bank_account_last4: e.target.value })
-                      }
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-                    />
-                  </div>
-                </div>
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-slate-900">Profile &amp; Payroll Summary</h3>
                 <button
-                  type="submit"
-                  disabled={savingPersonal}
-                  className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold"
+                  type="button"
+                  onClick={() => setActiveTab('profile')}
+                  className="text-xs font-semibold text-indigo-600 hover:text-indigo-700"
                 >
-                  {savingPersonal ? 'Saving...' : 'Save Personal Info'}
+                  Open Forms →
                 </button>
-              </form>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-100 space-y-1">
+                  <p className="font-semibold text-slate-700 flex items-center gap-1.5">
+                    <UserCheck className="w-3.5 h-3.5 text-indigo-600" /> Personal Info
+                  </p>
+                  <p className="text-slate-600">
+                    Email: {dashboard.employee.personal_email || 'Not provided'}
+                  </p>
+                  <p className="text-slate-600">Phone: {dashboard.employee.phone || 'Not provided'}</p>
+                  <p className="text-slate-600">
+                    DOB: {dashboard.employee.date_of_birth || 'Not provided'}
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-100 space-y-1">
+                  <p className="font-semibold text-slate-700 flex items-center gap-1.5">
+                    <Landmark className="w-3.5 h-3.5 text-indigo-600" /> Bank Details
+                  </p>
+                  {dashboard.employee.bank_details ? (
+                    <>
+                      <p className="text-slate-600">{dashboard.employee.bank_details.bank_name}</p>
+                      <p className="font-mono text-slate-800 font-semibold">
+                        {dashboard.employee.bank_details.account_number_masked}
+                      </p>
+                      <p className="text-slate-500">
+                        IFSC: {dashboard.employee.bank_details.ifsc_code}
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-slate-500">Bank details not submitted yet.</p>
+                  )}
+                </div>
+              </div>
+              <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('tasks')}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium"
+                >
+                  Go to Checklist
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('documents')}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium hover:bg-slate-50"
+                >
+                  Upload Documents
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('policies')}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium hover:bg-slate-50"
+                >
+                  Acknowledge Policies
+                </button>
+              </div>
             </div>
 
             <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
@@ -417,6 +473,24 @@ export default function EmployeeDashboard() {
             </div>
           </div>
         </div>
+      ) : activeTab === 'profile' && dashboard ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <PersonalInfoFormPanel
+            employee={dashboard.employee}
+            task={personalTask}
+            onSaved={loadData}
+            onError={setError}
+            onFeedback={setFeedback}
+          />
+          <BankDetailsFormPanel
+            employee={dashboard.employee}
+            task={bankTask}
+            bankDocuments={bankDocs}
+            onSaved={loadData}
+            onError={setError}
+            onFeedback={setFeedback}
+          />
+        </div>
       ) : activeTab === 'tasks' ? (
         <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
           <h2 className="text-sm font-semibold text-slate-900 mb-4">
@@ -425,68 +499,119 @@ export default function EmployeeDashboard() {
           {tasks.length === 0 ? (
             <p className="text-xs text-slate-500">No onboarding tasks assigned yet.</p>
           ) : (
-            <div className="space-y-3">
-              {tasks.map((task) => (
-                <div
-                  key={task.id}
-                  className="p-4 rounded-xl border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-                >
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <p className="text-sm font-semibold text-slate-900">{task.title}</p>
-                      <StatusBadge value={task.priority} />
-                      <StatusBadge value={task.status} />
-                      {task.requires_hr_verification && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[11px] font-medium">
-                          <ShieldAlert className="w-3 h-3" /> HR Verification Required
-                        </span>
-                      )}
-                    </div>
-                    {task.description && <p className="text-xs text-slate-600">{task.description}</p>}
-                    {task.rejection_reason && (
-                      <p className="text-xs font-medium text-rose-700">
-                        Rejection Reason: {task.rejection_reason}
-                      </p>
-                    )}
-                    <p className="text-[11px] text-slate-400">
-                      {task.category} · Due {task.due_date}
-                    </p>
-                  </div>
+            <div className="space-y-4">
+              {tasks.map((task) => {
+                const isDedicatedWorkflow = [
+                  'personal_info',
+                  'bank_details',
+                  'document',
+                  'policy_ack',
+                ].includes(task.task_type);
+                const matchingDocs = task.doc_type
+                  ? documents.filter(
+                      (d) =>
+                        String(d.doc_type || '').toLowerCase() ===
+                        String(task.doc_type || '').toLowerCase()
+                    )
+                  : [];
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {task.requires_hr_verification ? (
+                return (
+                  <div
+                    key={task.id}
+                    className="p-4 rounded-xl border border-slate-200 space-y-3"
+                  >
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-sm font-semibold text-slate-900">{task.title}</p>
+                          <StatusBadge value={task.priority} />
+                          <StatusBadge value={task.status} />
+                          {task.requires_hr_verification && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[11px] font-medium">
+                              <ShieldAlert className="w-3 h-3" /> HR Verification Required
+                            </span>
+                          )}
+                        </div>
+                        {task.description && (
+                          <p className="text-xs text-slate-600">{task.description}</p>
+                        )}
+                        {task.doc_type === 'Educational Certificates' && matchingDocs.length > 0 && (
+                          <p className="text-[11px] text-indigo-700 font-medium">
+                            {matchingDocs.length} certificate(s) uploaded ·{' '}
+                            {matchingDocs.filter((d) => d.status === 'approved').length} approved ·{' '}
+                            {matchingDocs.filter((d) => d.status === 'pending').length} pending review
+                          </p>
+                        )}
+                        {task.task_type === 'policy_ack' && (
+                          <p className="text-[11px] text-indigo-700 font-medium">
+                            Acknowledged {policySummary.acknowledged} of {policySummary.total} published policies
+                          </p>
+                        )}
+                        {task.rejection_reason && (
+                          <p className="text-xs font-medium text-rose-700">
+                            Rejection Reason: {task.rejection_reason}
+                          </p>
+                        )}
+                        <p className="text-[11px] text-slate-400">
+                          {task.category} · Due {task.due_date}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {isDedicatedWorkflow ? (
+                          <button
+                            type="button"
+                            onClick={() => openWorkflowForTask(task)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium"
+                          >
+                            {task.task_type === 'personal_info'
+                              ? 'Open Personal Info Form'
+                              : task.task_type === 'bank_details'
+                                ? 'Open Bank Details Form'
+                                : task.task_type === 'policy_ack'
+                                  ? 'Read & Acknowledge Policies'
+                                  : task.status === 'rejected'
+                                    ? 'Re-upload Document'
+                                    : task.doc_type === 'Educational Certificates'
+                                      ? 'Upload Certificates'
+                                      : 'Upload Document'}
+                          </button>
+                        ) : (
+                          <select
+                            value={task.status}
+                            onChange={(e) => handleTaskStatusChange(task.id, e.target.value)}
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium bg-white"
+                          >
+                            <option value="pending">Pending</option>
+                            <option value="in_progress">In Progress</option>
+                            <option value="submitted">Submitted</option>
+                            <option value="completed">Completed</option>
+                          </select>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="Optional submission note for HR..."
+                        value={taskNotes[task.id] ?? ''}
+                        onChange={(e) => setTaskNotes({ ...taskNotes, [task.id]: e.target.value })}
+                        className="flex-1 min-w-[220px] px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
+                      />
                       <button
                         type="button"
-                        onClick={() => jumpToUploadForTask(task)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium"
+                        disabled={savingNoteId === task.id}
+                        onClick={() => handleSaveTaskNote(task.id)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
                       >
-                        <FileUp className="w-3.5 h-3.5" />
-                        {task.status === 'rejected' ? 'Re-upload Document' : 'Upload Document'}
+                        <Save className="w-3.5 h-3.5" />
+                        {savingNoteId === task.id ? 'Saving...' : 'Save Note'}
                       </button>
-                    ) : (
-                      <>
-                        <input
-                          type="text"
-                          placeholder="Submission note (optional)"
-                          value={taskNotes[task.id] || ''}
-                          onChange={(e) => setTaskNotes({ ...taskNotes, [task.id]: e.target.value })}
-                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs w-44"
-                        />
-                        <select
-                          value={task.status}
-                          onChange={(e) => handleTaskStatusChange(task.id, e.target.value)}
-                          className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium bg-white"
-                        >
-                          <option value="pending">Pending</option>
-                          <option value="in_progress">In Progress</option>
-                          <option value="submitted">Submitted</option>
-                          <option value="completed">Completed</option>
-                        </select>
-                      </>
-                    )}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -503,6 +628,7 @@ export default function EmployeeDashboard() {
                   onClick={() => {
                     setReplaceDocId(null);
                     setDocTitle('');
+                    setDocSubmissionNote('');
                   }}
                   className="text-xs text-slate-500 hover:text-slate-700"
                 >
@@ -512,41 +638,75 @@ export default function EmployeeDashboard() {
             </div>
             <form onSubmit={handleUploadDocument} className="space-y-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Document Title</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Document Type
+                </label>
+                <select
+                  value={docType}
+                  disabled={Boolean(replaceDocId)}
+                  onChange={(e) => {
+                    setDocType(e.target.value);
+                    setDocFiles([]);
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white disabled:bg-slate-50"
+                >
+                  <option value="Identity Proof">Identity Proof</option>
+                  <option value="Address Proof">Address Proof</option>
+                  <option value="Educational Certificates">
+                    Educational Certificates (Multiple Allowed)
+                  </option>
+                  <option value="Bank Details">Bank Details (Cancelled Cheque / Passbook)</option>
+                  <option value="Tax Form">Tax Form</option>
+                  <option value="Signed Offer Letter">Signed Offer Letter</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Document Title {docType === 'Educational Certificates' ? '(or auto-named per file)' : '*'}
+                </label>
                 <input
                   type="text"
-                  required
-                  placeholder="e.g. Passport Copy"
+                  required={docType !== 'Educational Certificates' || docFiles.length <= 1}
+                  placeholder={
+                    docType === 'Educational Certificates'
+                      ? 'e.g. B.Tech Degree / Semester Marksheet'
+                      : 'e.g. Passport Copy'
+                  }
                   value={docTitle}
                   onChange={(e) => setDocTitle(e.target.value)}
                   className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Document Type</label>
-                <select
-                  value={docType}
-                  onChange={(e) => setDocType(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-                >
-                  <option value="Identity Proof">Identity Proof</option>
-                  <option value="Address Proof">Address Proof</option>
-                  <option value="Educational Certificates">Educational Certificates</option>
-                  <option value="Tax Form">Tax Form</option>
-                  <option value="Signed Offer Letter">Signed Offer Letter</option>
-                  <option value="Bank Details">Bank Details</option>
-                </select>
-              </div>
-              <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  File (PDF, PNG, JPG, TXT, DOCX · max 5 MB)
+                  {docType === 'Educational Certificates' && !replaceDocId
+                    ? 'Select File(s) — Multiple PDF/Image files supported (max 5 MB each)'
+                    : 'File (PDF, PNG, JPG, TXT, DOCX · max 5 MB)'}
                 </label>
                 <input
                   type="file"
                   required
+                  multiple={docType === 'Educational Certificates' && !replaceDocId}
                   accept=".pdf,.png,.jpg,.jpeg,.txt,.docx"
-                  onChange={(e) => setDocFile(e.target.files?.[0] || null)}
+                  onChange={(e) => setDocFiles(Array.from(e.target.files || []))}
                   className="w-full text-xs text-slate-600"
+                />
+                {docFiles.length > 1 && (
+                  <p className="text-[11px] text-indigo-700 mt-1">
+                    {docFiles.length} files queued for individual HR verification.
+                  </p>
+                )}
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Submission Note (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="Optional note for HR reviewer"
+                  value={docSubmissionNote}
+                  onChange={(e) => setDocSubmissionNote(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
                 />
               </div>
               <button
@@ -554,7 +714,13 @@ export default function EmployeeDashboard() {
                 disabled={uploading}
                 className="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-semibold"
               >
-                {uploading ? 'Uploading...' : replaceDocId ? 'Re-upload Document' : 'Submit Document'}
+                {uploading
+                  ? 'Uploading...'
+                  : replaceDocId
+                    ? 'Re-upload Document'
+                    : docFiles.length > 1
+                      ? `Upload ${docFiles.length} Documents`
+                      : 'Submit Document'}
               </button>
             </form>
           </div>
@@ -580,6 +746,11 @@ export default function EmployeeDashboard() {
                       <p className="text-xs text-slate-500 mt-1">
                         {doc.doc_type} · {doc.file_name}
                       </p>
+                      {doc.submission_notes && (
+                        <p className="text-xs text-slate-600 mt-1">
+                          Your Note: {doc.submission_notes}
+                        </p>
+                      )}
                       {(doc.rejection_reason || doc.review_notes) && (
                         <p className="text-xs text-rose-700 mt-1">
                           HR Feedback: {doc.rejection_reason || doc.review_notes}
@@ -611,23 +782,107 @@ export default function EmployeeDashboard() {
           </div>
         </div>
       ) : activeTab === 'policies' ? (
-        <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-          <h2 className="text-sm font-semibold text-slate-900 mb-4">Company Onboarding Policies</h2>
-          <div className="space-y-4">
-            {policies.map((p) => (
-              <div key={p.id} className="p-4 rounded-xl border border-slate-200">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-slate-900">{p.title}</h3>
-                  <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-indigo-50 text-indigo-700">
-                    {p.category}
-                  </span>
-                </div>
-                <p className="mt-2 text-xs text-slate-600 leading-relaxed whitespace-pre-line">
-                  {p.content}
-                </p>
-              </div>
-            ))}
+        <div className="space-y-4">
+          <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Company Onboarding Policies &amp; Acknowledgement
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Read each published policy carefully and submit your explicit acknowledgement.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 text-xs">
+              <span className="font-semibold text-indigo-700">
+                {policySummary.acknowledged}/{policySummary.total} Acknowledged
+              </span>
+              <StatusBadge value={policySummary.all_acknowledged ? 'completed' : 'pending'} />
+            </div>
           </div>
+
+          {policies.length === 0 ? (
+            <div className="bg-white rounded-xl border border-slate-200 p-5 text-xs text-slate-500">
+              No published company policies are available yet.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {policies.map((p) => (
+                <div key={p.id} className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-semibold text-slate-900">{p.title}</h3>
+                      <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-indigo-50 text-indigo-700">
+                        {p.category}
+                      </span>
+                      <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                        v{p.version || 1}
+                      </span>
+                    </div>
+                    {p.acknowledged ? (
+                      <StatusBadge value="approved" />
+                    ) : (
+                      <StatusBadge value="pending" />
+                    )}
+                  </div>
+
+                  <p className="text-xs text-slate-600 leading-relaxed whitespace-pre-line">
+                    {p.content}
+                  </p>
+
+                  {p.acknowledged ? (
+                    <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-800 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Acknowledged on{' '}
+                        {p.acknowledged_at
+                          ? new Date(p.acknowledged_at).toLocaleString()
+                          : 'recorded'}{' '}
+                        (v{p.version || 1})
+                      </span>
+                      {p.acknowledgement_notes && (
+                        <span className="text-emerald-700">Note: {p.acknowledgement_notes}</span>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="pt-3 border-t border-slate-100 space-y-2.5 text-xs">
+                      <label className="flex items-center gap-2 text-slate-800 font-medium cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(policyChecked[p.id])}
+                          onChange={(e) =>
+                            setPolicyChecked({ ...policyChecked, [p.id]: e.target.checked })
+                          }
+                          className="rounded border-slate-300 text-indigo-600"
+                        />
+                        <span>
+                          I have read and acknowledge {p.title} (Version {p.version || 1})
+                        </span>
+                      </label>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          placeholder="Optional acknowledgement note..."
+                          value={policyNotes[p.id] || ''}
+                          onChange={(e) =>
+                            setPolicyNotes({ ...policyNotes, [p.id]: e.target.value })
+                          }
+                          className="flex-1 min-w-[220px] px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
+                        />
+                        <button
+                          type="button"
+                          disabled={acknowledgingId === p.id || !policyChecked[p.id]}
+                          onClick={() => handleAcknowledgePolicy(p)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {acknowledgingId === p.id ? 'Recording...' : 'Confirm & Acknowledge'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       ) : (
         <AIAssistantPanel />

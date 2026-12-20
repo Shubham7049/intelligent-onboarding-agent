@@ -36,6 +36,7 @@ export default function HRDashboard() {
   const [employees, setEmployees] = useState([]);
   const [tasks, setTasks] = useState([]);
   const [documents, setDocuments] = useState([]);
+  const [taskStatusFilter, setTaskStatusFilter] = useState('incomplete');
   const [docStatusFilter, setDocStatusFilter] = useState('');
   const [policies, setPolicies] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -438,37 +439,76 @@ export default function HRDashboard() {
           </div>
 
           <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-            <h2 className="text-sm font-semibold text-slate-900 mb-4">All Onboarding Tasks ({tasks.length})</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <h2 className="text-sm font-semibold text-slate-900">
+                Onboarding Tasks (
+                {
+                  tasks.filter((t) =>
+                    taskStatusFilter === 'incomplete'
+                      ? t.status !== 'completed'
+                      : taskStatusFilter
+                        ? t.status === taskStatusFilter
+                        : true
+                  ).length
+                }
+                )
+              </h2>
+              <select
+                value={taskStatusFilter}
+                onChange={(e) => setTaskStatusFilter(e.target.value)}
+                className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs bg-white"
+              >
+                <option value="incomplete">Incomplete Tasks</option>
+                <option value="">All Tasks</option>
+                <option value="submitted">Submitted (Awaiting Review)</option>
+                <option value="pending">Pending</option>
+                <option value="rejected">Rejected</option>
+                <option value="completed">Completed</option>
+              </select>
+            </div>
             <div className="space-y-3">
-              {tasks.map((t) => (
-                <div
-                  key={t.id}
-                  className="p-3.5 rounded-lg border border-slate-200 flex flex-wrap items-center justify-between gap-3"
-                >
-                  <div>
-                    <p className="text-sm font-semibold text-slate-900">{t.title}</p>
-                    <p className="text-xs text-slate-500">
-                      {t.employee_name} · {t.category} · Due {t.due_date}
-                    </p>
+              {tasks
+                .filter((t) =>
+                  taskStatusFilter === 'incomplete'
+                    ? t.status !== 'completed'
+                    : taskStatusFilter
+                      ? t.status === taskStatusFilter
+                      : true
+                )
+                .map((t) => (
+                  <div
+                    key={t.id}
+                    className="p-3.5 rounded-lg border border-slate-200 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900">{t.title}</p>
+                      <p className="text-xs text-slate-500">
+                        {t.employee_name} · {t.category} · Due {t.due_date}
+                      </p>
+                      {t.submission_notes && (
+                        <p className="text-xs text-indigo-700 mt-1">
+                          Employee Note: {t.submission_notes}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <StatusBadge value={t.priority} />
+                      <StatusBadge value={t.status} />
+                      <select
+                        value={t.status}
+                        onChange={(e) => handleUpdateTaskStatus(t.id, e.target.value)}
+                        className="px-2 py-1 rounded border border-slate-300 text-xs bg-white"
+                        aria-label={`Status for ${t.title}`}
+                      >
+                        <option value="pending">Pending</option>
+                        <option value="in_progress">In Progress</option>
+                        <option value="submitted">Submitted</option>
+                        <option value="completed">Completed</option>
+                        <option value="rejected">Rejected</option>
+                      </select>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <StatusBadge value={t.priority} />
-                    <StatusBadge value={t.status} />
-                    <select
-                      value={t.status}
-                      onChange={(e) => handleUpdateTaskStatus(t.id, e.target.value)}
-                      className="px-2 py-1 rounded border border-slate-300 text-xs bg-white"
-                      aria-label={`Status for ${t.title}`}
-                    >
-                      <option value="pending">Pending</option>
-                      <option value="in_progress">In Progress</option>
-                      <option value="submitted">Submitted</option>
-                      <option value="completed">Completed</option>
-                      <option value="rejected">Rejected</option>
-                    </select>
-                  </div>
-                </div>
-              ))}
+                ))}
             </div>
           </div>
         </div>
@@ -507,9 +547,14 @@ export default function HRDashboard() {
                       {doc.employee_name} ({doc.employee_department}) · Type: {doc.doc_type} · File:{' '}
                       {doc.file_name}
                     </p>
+                    {doc.submission_notes && (
+                      <p className="text-xs text-indigo-700 mt-1">
+                        Employee Submission Note: {doc.submission_notes}
+                      </p>
+                    )}
                     {(doc.rejection_reason || doc.review_notes) && (
                       <p className="text-xs text-slate-600 mt-1">
-                        Notes: {doc.rejection_reason || doc.review_notes}
+                        HR Review Notes: {doc.rejection_reason || doc.review_notes}
                       </p>
                     )}
                   </div>

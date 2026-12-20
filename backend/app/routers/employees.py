@@ -9,17 +9,28 @@ from app.db import get_db
 from app.deps import get_current_user, parse_object_id, require_roles
 from app.models import (
     CreateEmployeeRequest,
+    SubmitBankDetailsRequest,
     UpdateEmployeeRequest,
     UpdatePersonalInfoRequest,
     serialize_doc,
 )
-from app.services.audit import create_notification, log_audit
-from app.services.onboarding import create_employee_with_account
+from app.services.audit import create_notification, log_audit, recalculate_employee_progress
+from app.services.onboarding import (
+    create_employee_with_account,
+    hash_sensitive_value,
+    mask_account_number,
+    recompute_doc_task_status,
+    redact_employee_for_role,
+)
 
 router = APIRouter(prefix="/employees", tags=["Employees"])
 
 
-async def _enrich_employee_list(db: Any, employees: list[dict[str, Any]]) -> list[dict[str, Any]]:
+async def _enrich_employee_list(
+    db: Any,
+    employees: list[dict[str, Any]],
+    viewer_role: str | None = None,
+) -> list[dict[str, Any]]:
     managers = await db["users"].find({"role": "MANAGER"}).to_list(length=200)
     manager_map = {str(m["_id"]): m["full_name"] for m in managers}
     users = await db["users"].find({"role": "EMPLOYEE"}).to_list(length=1000)
@@ -59,7 +70,7 @@ async def _enrich_employee_list(db: Any, employees: list[dict[str, Any]]) -> lis
             "approved": sum(1 for d in e_docs if d.get("status") == "approved"),
             "rejected": sum(1 for d in e_docs if d.get("status") == "rejected"),
         }
-        results.append(item)
+        results.append(redact_employee_for_role(item, viewer_role))
     return results
 
 
@@ -154,17 +165,101 @@ async def update_my_personal_info(
     if not emp:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee profile not found.")
 
+    now = datetime.now(timezone.utc)
     updates: dict[str, Any] = {}
-    for field in ("phone", "location", "address", "emergency_contact", "bank_name", "bank_account_last4"):
+    simple_fields = (
+        "full_name",
+        "personal_email",
+        "phone",
+        "date_of_birth",
+        "location",
+        "address",
+        "current_address",
+        "permanent_address",
+        "emergency_contact",
+        "emergency_contact_name",
+        "emergency_contact_relationship",
+        "emergency_contact_phone",
+        "bank_name",
+        "bank_account_last4",
+    )
+    for field in simple_fields:
         val = getattr(payload, field)
         if val is not None:
             updates[field] = val.strip()
 
-    if updates:
-        updates["updated_at"] = datetime.now(timezone.utc)
-        await db["employees"].update_one({"_id": emp["_id"]}, {"$set": updates})
+    # Keep legacy address & structured current_address synchronized
+    if updates.get("current_address") and not updates.get("address"):
+        updates["address"] = updates["current_address"]
+    elif updates.get("address") and not updates.get("current_address"):
+        updates["current_address"] = updates["address"]
 
+    # Keep legacy emergency_contact string & structured emergency fields synchronized
+    if updates.get("emergency_contact_name") or updates.get("emergency_contact_phone"):
+        em_name = updates.get("emergency_contact_name", emp.get("emergency_contact_name", ""))
+        em_rel = updates.get("emergency_contact_relationship", emp.get("emergency_contact_relationship", ""))
+        em_phone = updates.get("emergency_contact_phone", emp.get("emergency_contact_phone", ""))
+        summary_parts = [p for p in [em_name, f"({em_rel})" if em_rel else "", em_phone] if p]
+        if summary_parts and not updates.get("emergency_contact"):
+            updates["emergency_contact"] = " ".join(summary_parts)
+
+    if updates.get("full_name"):
+        await db["users"].update_one(
+            {"_id": parse_object_id(current_user["id"], "user ID")},
+            {"$set": {"full_name": updates["full_name"], "updated_at": now}},
+        )
+
+    updates["personal_info_submitted"] = True
+    updates["personal_info_submitted_at"] = now
+    updates["updated_at"] = now
+    await db["employees"].update_one({"_id": emp["_id"]}, {"$set": updates})
+
+    emp_id = str(emp["_id"])
     updated = await db["employees"].find_one({"_id": emp["_id"]})
+
+    # Sync "Complete personal information" task
+    personal_task = await db["onboarding_tasks"].find_one(
+        {"employee_id": emp_id, "task_type": "personal_info"}
+    )
+    if personal_task:
+        has_address = bool((updated.get("current_address") or updated.get("address") or "").strip())
+        has_emergency = bool(
+            (updated.get("emergency_contact") or updated.get("emergency_contact_name") or "").strip()
+            and (updated.get("emergency_contact_phone") or updated.get("emergency_contact") or "").strip()
+        )
+        has_phone = bool((updated.get("phone") or "").strip())
+        has_rich_profile = bool(
+            (updated.get("personal_email") or "").strip()
+            and (updated.get("date_of_birth") or "").strip()
+            and (updated.get("permanent_address") or "").strip()
+            and has_phone
+            and has_address
+            and has_emergency
+        )
+        task_updates: dict[str, Any] = {"updated_at": now}
+        if payload.submission_notes is not None:
+            task_updates["submission_notes"] = payload.submission_notes.strip()
+        if has_rich_profile:
+            task_updates["status"] = "completed"
+            task_updates["completed_at"] = now
+            task_updates["rejection_reason"] = ""
+        elif personal_task.get("status") == "pending":
+            task_updates["status"] = "in_progress"
+        await db["onboarding_tasks"].update_one({"_id": personal_task["_id"]}, {"$set": task_updates})
+        await recalculate_employee_progress(db, emp_id)
+
+    hr_users = await db["users"].find({"role": "HR", "is_active": True}).to_list(length=50)
+    for hr_user in hr_users:
+        await create_notification(
+            db,
+            user_id=str(hr_user["_id"]),
+            title="Personal Information Updated",
+            message=f"{updated['full_name']} submitted personal information details.",
+            notif_type="profile",
+            link="/hr",
+            event_key=f"personal_info_submitted:{emp_id}:{now.strftime('%Y%m%d%H%M')}:{hr_user['_id']}",
+        )
+
     await log_audit(
         db,
         actor_id=current_user["id"],
@@ -172,10 +267,114 @@ async def update_my_personal_info(
         actor_role=current_user["role"],
         action="EMPLOYEE_UPDATE_PERSONAL_INFO",
         target_type="employee",
-        target_id=str(emp["_id"]),
-        details={"fields": list(updates.keys())},
+        target_id=emp_id,
+        details={"fields": sorted(updates.keys())},
     )
-    return {"employee": serialize_doc(updated)}
+    updated_task = (
+        await db["onboarding_tasks"].find_one({"employee_id": emp_id, "task_type": "personal_info"})
+    )
+    return {
+        "employee": redact_employee_for_role(serialize_doc(updated), current_user.get("role")),
+        "task": serialize_doc(updated_task),
+        "onboarding_progress": updated.get("onboarding_progress", 0),
+    }
+
+
+@router.put("/me/bank-details")
+async def submit_my_bank_details(
+    payload: SubmitBankDetailsRequest,
+    current_user: dict[str, Any] = Depends(require_roles("EMPLOYEE")),
+) -> dict[str, Any]:
+    db = get_db()
+    emp = await db["employees"].find_one({"user_id": current_user["id"]})
+    if not emp:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee profile not found.")
+
+    emp_id = str(emp["_id"])
+    now = datetime.now(timezone.utc)
+    masked_number = mask_account_number(payload.account_number)
+    last4 = payload.account_number[-4:]
+    bank_record = {
+        "account_holder_name": payload.account_holder_name.strip(),
+        "bank_name": payload.bank_name.strip(),
+        "account_number_masked": masked_number,
+        "account_number_last4": last4,
+        "account_number_hash": hash_sensitive_value(payload.account_number),
+        "ifsc_code": payload.ifsc_code.strip().upper(),
+        "account_type": payload.account_type,
+        "branch_name": payload.branch_name.strip(),
+        "submitted_at": now,
+        "updated_at": now,
+    }
+
+    await db["employees"].update_one(
+        {"_id": emp["_id"]},
+        {
+            "$set": {
+                "bank_name": bank_record["bank_name"],
+                "bank_account_last4": last4,
+                "bank_account_masked": masked_number,
+                "bank_details": bank_record,
+                "bank_details_submitted": True,
+                "updated_at": now,
+            }
+        },
+    )
+
+    bank_task = await db["onboarding_tasks"].find_one(
+        {"employee_id": emp_id, "task_type": "bank_details"}
+    )
+    if bank_task:
+        note = payload.submission_notes.strip() if payload.submission_notes is not None else None
+        if note is not None:
+            await db["onboarding_tasks"].update_one(
+                {"_id": bank_task["_id"]},
+                {"$set": {"submission_notes": note, "updated_at": now}},
+            )
+        await recompute_doc_task_status(
+            db,
+            employee_id=emp_id,
+            doc_type="Bank Details",
+            submission_notes=note,
+        )
+
+    hr_users = await db["users"].find({"role": "HR", "is_active": True}).to_list(length=50)
+    for hr_user in hr_users:
+        await create_notification(
+            db,
+            user_id=str(hr_user["_id"]),
+            title="Bank Details Submitted",
+            message=f"{emp['full_name']} submitted payroll bank details ({bank_record['bank_name']} · {masked_number}).",
+            notif_type="payroll",
+            link="/hr",
+            event_key=f"bank_details_submitted:{emp_id}:{now.strftime('%Y%m%d%H%M')}:{hr_user['_id']}",
+        )
+
+    await log_audit(
+        db,
+        actor_id=current_user["id"],
+        actor_email=current_user["email"],
+        actor_role=current_user["role"],
+        action="EMPLOYEE_SUBMIT_BANK_DETAILS",
+        target_type="employee",
+        target_id=emp_id,
+        details={
+            "bank_name": bank_record["bank_name"],
+            "account_number_masked": masked_number,
+            "ifsc_code": bank_record["ifsc_code"],
+            "account_type": bank_record["account_type"],
+        },
+    )
+
+    updated = await db["employees"].find_one({"_id": emp["_id"]})
+    updated_task = await db["onboarding_tasks"].find_one(
+        {"employee_id": emp_id, "task_type": "bank_details"}
+    )
+    return {
+        "employee": redact_employee_for_role(serialize_doc(updated), current_user.get("role")),
+        "task": serialize_doc(updated_task),
+        "onboarding_progress": updated.get("onboarding_progress", 0),
+    }
 
 
 @router.get("/{employee_id}")
@@ -201,7 +400,7 @@ async def get_employee_detail_endpoint(
             detail="Employees may only view their own profile.",
         )
 
-    enriched = (await _enrich_employee_list(db, [emp]))[0]
+    enriched = (await _enrich_employee_list(db, [emp], viewer_role=role))[0]
     tasks = (
         await db["onboarding_tasks"]
         .find({"employee_id": employee_id})
@@ -214,10 +413,53 @@ async def get_employee_detail_endpoint(
         .sort("created_at", -1)
         .to_list(length=200)
     )
+    if role == "MANAGER":
+        safe_tasks = [
+            serialize_doc(t, exclude={"submission_notes"})
+            for t in tasks
+        ]
+        safe_docs = [
+            {
+                "id": str(d["_id"]),
+                "title": d.get("title"),
+                "doc_type": d.get("doc_type"),
+                "status": d.get("status"),
+                "created_at": serialize_doc(d).get("created_at"),
+            }
+            for d in docs
+        ]
+        return {
+            "employee": enriched,
+            "tasks": safe_tasks,
+            "documents": safe_docs,
+        }
+
+    published_policies = (
+        await db["policies"].find({"is_published": {"$ne": False}}).sort("created_at", -1).to_list(length=200)
+    )
+    acks = await db["policy_acknowledgements"].find({"employee_id": employee_id}).to_list(length=500)
+    ack_map = {(a.get("policy_id"), int(a.get("policy_version", 1))): a for a in acks}
+    policy_acks = []
+    for p in published_policies:
+        pid = str(p["_id"])
+        pver = int(p.get("version", 1))
+        ack_doc = ack_map.get((pid, pver))
+        policy_acks.append(
+            {
+                "policy_id": pid,
+                "title": p.get("title"),
+                "category": p.get("category", "General"),
+                "policy_version": pver,
+                "acknowledged": ack_doc is not None,
+                "acknowledged_at": serialize_doc(ack_doc).get("acknowledged_at") if ack_doc else None,
+            }
+        )
+
     return {
         "employee": enriched,
         "tasks": [serialize_doc(t) for t in tasks],
         "documents": [serialize_doc(d, exclude={"stored_path"}) for d in docs],
+        "policy_acknowledgements": policy_acks,
     }
 
 

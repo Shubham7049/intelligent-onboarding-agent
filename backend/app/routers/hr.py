@@ -25,6 +25,7 @@ from app.routers.employees import _apply_employee_update
 from app.services.audit import create_notification, log_audit, recalculate_employee_progress
 from app.services.onboarding import (
     create_employee_with_account,
+    redact_employee_for_role,
     resolve_safe_stored_path,
     sync_task_on_document_verification,
 )
@@ -61,7 +62,7 @@ async def list_employees() -> dict[str, Any]:
 
     results = []
     for emp in employees:
-        item = serialize_doc(emp)
+        item = redact_employee_for_role(serialize_doc(emp), "HR")
         emp_id = item["id"]
         emp_tasks = [t for t in tasks if t.get("employee_id") == emp_id]
         emp_docs = [d for d in docs if d.get("employee_id") == emp_id]
@@ -334,6 +335,7 @@ async def create_policy(
         "title": payload.title.strip(),
         "category": payload.category.strip() or "General",
         "content": payload.content.strip(),
+        "version": payload.version,
         "source_type": "text",
         "is_published": payload.is_published,
         "created_by": current_user["id"],
@@ -423,6 +425,7 @@ async def upload_policy_pdf(
         "title": title.strip(),
         "category": category.strip() or "General",
         "content": content,
+        "version": 1,
         "source_type": "pdf",
         "file_name": orig_name,
         "stored_path": str(stored_path),

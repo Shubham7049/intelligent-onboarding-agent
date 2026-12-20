@@ -2,10 +2,11 @@
 
 from datetime import datetime
 from enum import Enum
+import re
 from typing import Any
 
 from bson import ObjectId
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 
 class RoleEnum(str, Enum):
@@ -84,12 +85,97 @@ class UpdateEmployeeRequest(BaseModel):
 
 
 class UpdatePersonalInfoRequest(BaseModel):
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+    personal_email: str | None = Field(default=None, max_length=160)
     phone: str | None = Field(default=None, max_length=30)
+    date_of_birth: str | None = Field(default=None, max_length=32)
     location: str | None = Field(default=None, max_length=100)
     address: str | None = Field(default=None, max_length=300)
+    current_address: str | None = Field(default=None, max_length=300)
+    permanent_address: str | None = Field(default=None, max_length=300)
     emergency_contact: str | None = Field(default=None, max_length=120)
+    emergency_contact_name: str | None = Field(default=None, max_length=120)
+    emergency_contact_relationship: str | None = Field(default=None, max_length=60)
+    emergency_contact_phone: str | None = Field(default=None, max_length=30)
     bank_name: str | None = Field(default=None, max_length=100)
     bank_account_last4: str | None = Field(default=None, max_length=4)
+    submission_notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("personal_email")
+    @classmethod
+    def validate_personal_email(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return v
+        cleaned = v.strip().lower()
+        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", cleaned):
+            raise ValueError("Personal email must be a valid email address.")
+        return cleaned
+
+    @field_validator("date_of_birth")
+    @classmethod
+    def validate_dob(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return v
+        cleaned = v.strip()[:10]
+        try:
+            datetime.strptime(cleaned, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError("Date of birth must be in YYYY-MM-DD format.") from exc
+        return cleaned
+
+
+class SubmitBankDetailsRequest(BaseModel):
+    account_holder_name: str = Field(min_length=2, max_length=120)
+    bank_name: str = Field(min_length=2, max_length=100)
+    account_number: str = Field(min_length=6, max_length=34)
+    confirm_account_number: str = Field(min_length=6, max_length=34)
+    ifsc_code: str = Field(min_length=6, max_length=20)
+    account_type: str = Field(default="savings")
+    branch_name: str = Field(min_length=2, max_length=120)
+    submission_notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("account_number", "confirm_account_number")
+    @classmethod
+    def validate_account_digits(cls, v: str) -> str:
+        digits = re.sub(r"[\s-]+", "", v.strip())
+        if not digits.isdigit() or not (6 <= len(digits) <= 24):
+            raise ValueError("Account number must contain 6 to 24 numeric digits.")
+        return digits
+
+    @field_validator("ifsc_code")
+    @classmethod
+    def validate_ifsc(cls, v: str) -> str:
+        cleaned = v.strip().upper()
+        if not re.match(r"^[A-Z]{4}0[A-Z0-9]{6}$", cleaned):
+            raise ValueError("IFSC code must be 11 characters in standard format (e.g. HDFC0001234).")
+        return cleaned
+
+    @field_validator("account_type")
+    @classmethod
+    def validate_account_type(cls, v: str) -> str:
+        norm = v.strip().lower()
+        if norm not in {"savings", "current", "salary"}:
+            raise ValueError("Account type must be 'savings', 'current', or 'salary'.")
+        return norm
+
+    @model_validator(mode="after")
+    def validate_matching_account_numbers(self) -> "SubmitBankDetailsRequest":
+        if self.account_number != self.confirm_account_number:
+            raise ValueError("Account number and confirm account number do not match.")
+        return self
+
+
+class AcknowledgePolicyRequest(BaseModel):
+    policy_id: str = Field(min_length=1, max_length=64)
+    acknowledged: bool = True
+    submission_notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("acknowledged")
+    @classmethod
+    def must_be_true(cls, v: bool) -> bool:
+        if not v:
+            raise ValueError("Explicit acknowledgement checkbox confirmation is required.")
+        return v
 
 
 class CreateTaskRequest(BaseModel):
@@ -137,6 +223,7 @@ class CreatePolicyRequest(BaseModel):
     title: str = Field(min_length=2, max_length=160)
     category: str = Field(default="General", max_length=80)
     content: str = Field(min_length=10)
+    version: int = Field(default=1, ge=1, le=1000)
     is_published: bool = True
 
 

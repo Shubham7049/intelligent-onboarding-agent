@@ -232,12 +232,15 @@ export default function ManagerDashboard() {
                 </div>
                 <div>
                   <p className="font-semibold text-slate-700 mb-2">
-                    Documents ({selectedDetail.documents.length})
+                    Document Verification Summary ({selectedDetail.documents.length})
+                  </p>
+                  <p className="text-[11px] text-slate-500 mb-2">
+                    Document contents, personal contact info, and bank details remain confidential to HR.
                   </p>
                   <div className="space-y-2">
                     {selectedDetail.documents.map((d) => (
                       <div key={d.id} className="p-2.5 rounded-lg bg-slate-50 flex justify-between gap-2">
-                        <span className="font-medium text-slate-800">{d.title}</span>
+                        <span className="font-medium text-slate-800">{d.doc_type || d.title}</span>
                         <StatusBadge value={d.status} />
                       </div>
                     ))}

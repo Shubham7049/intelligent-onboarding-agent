@@ -22,6 +22,7 @@ from app.services.agent_tools import (
     query_employee_statistics,
     query_onboarding_status,
     query_pending_tasks,
+    query_policy_acknowledgements,
     query_team_onboarding_status,
 )
 
@@ -67,10 +68,12 @@ def _role_system_prompt(current_user: dict[str, Any]) -> str:
         f"You are the Intelligent Onboarding Assistant for an enterprise HRMS platform. "
         f"The authenticated user is {name} with role {role}. "
         "Always use the provided authorized tools to retrieve real data before answering. "
-        "Use get_company_policies for company policy questions, and combine it with onboarding database tools "
-        "(such as get_document_status, get_pending_tasks, or get_onboarding_status) when both policy rules and "
-        "user records are relevant. "
-        "Never invent company policies, employee data, task statuses, document statuses, or statistics. "
+        "Use get_company_policies for company policy content questions, get_policy_acknowledgements "
+        "to check whether company policies have been read and acknowledged, get_document_status to check "
+        "pending/approved/rejected documents and exact rejection reasons, get_pending_tasks to check remaining tasks, "
+        "and get_onboarding_status / get_employee_details to check bank details submission status (masked only) "
+        "and overall onboarding progress. "
+        "Never reveal unmasked bank account numbers, passwords, tokens, or secrets, and never invent policies or data. "
         "When answering from get_company_policies, always cite the exact source policy title(s). "
         "If get_company_policies indicates no relevant information was found, clearly state that the requested "
         "information is not available in the published company policies. "
@@ -95,7 +98,9 @@ async def _fallback_without_groq(
         "Here are the verified results from authorized backend services:"
     ]
 
-    is_policy_intent = any(
+    is_ack_intent = any(w in q for w in ("acknowledg", "signed polic", "all policies", "all company policies"))
+    is_bank_intent = any(w in q for w in ("bank", "payroll", "ifsc", "cheque", "passbook", "account detail"))
+    is_policy_intent = (not is_ack_intent) and any(
         w in q
         for w in (
             "policy",
@@ -126,13 +131,29 @@ async def _fallback_without_groq(
             "passport",
             "approved",
             "rejected",
+            "why was",
             "pending doc",
         )
     )
-    is_task_intent = any(w in q for w in ("task", "pending", "checklist", "complete", "overdue", "incomplete", "before joining"))
-    is_status_intent = any(w in q for w in ("status", "progress", "onboarding", "profile", "manager", "team", "stat", "how many"))
+    is_task_intent = any(
+        w in q
+        for w in (
+            "task",
+            "remain",
+            "remaining",
+            "pending",
+            "checklist",
+            "complete",
+            "overdue",
+            "incomplete",
+            "before joining",
+        )
+    )
+    is_status_intent = is_bank_intent or any(
+        w in q for w in ("status", "progress", "onboarding", "profile", "manager", "team", "stat", "how many")
+    )
 
-    if is_policy_intent or not (is_doc_intent or is_task_intent or is_status_intent):
+    if is_policy_intent or not (is_doc_intent or is_task_intent or is_status_intent or is_ack_intent):
         pol_res = await query_company_policies(db, current_user, query=user_message)
         tools_used.append("get_company_policies")
         if pol_res.get("found"):
@@ -140,28 +161,47 @@ async def _fallback_without_groq(
             excerpts = [f"[{p['title']}] {p['excerpt']}" for p in pol_res.get("policies", [])]
             src_names = ", ".join(f"{s['title']} ({s['category']})" for s in sources)
             sections.append("Policy Answer:\n" + "\n".join(excerpts) + f"\n\nSources: {src_names}")
-        elif not (is_doc_intent or is_task_intent or is_status_intent):
+        elif not (is_doc_intent or is_task_intent or is_status_intent or is_ack_intent):
             sections.append(
                 "No relevant information was found in the published company policies. "
                 "I cannot answer questions outside the available policy documents and onboarding records."
             )
 
     if role == "EMPLOYEE":
+        if is_ack_intent:
+            ack_res = await query_policy_acknowledgements(db, current_user)
+            tools_used.append("get_policy_acknowledgements")
+            pending_titles = [p["title"] for p in ack_res.get("pending_policies", [])]
+            sections.append(
+                f"Policy Acknowledgements: {ack_res.get('acknowledged_count', 0)}/{ack_res.get('total_published', 0)} acknowledged "
+                f"(all acknowledged: {'Yes' if ack_res.get('all_acknowledged') else 'No'}). "
+                f"Pending: {', '.join(pending_titles) or 'None'}."
+            )
         if is_doc_intent:
             doc_res = await query_document_status(db, current_user)
             tools_used.append("get_document_status")
             s = doc_res.get("summary", {})
             missing = doc_res.get("missing_required_documents", [])
-            sections.append(
+            pending_docs = [f"{d['title']} ({d['doc_type']})" for d in doc_res.get("pending_documents", [])]
+            rejected_docs = [
+                f"{d['title']}: {d['rejection_reason'] or 'No reason specified'}"
+                for d in doc_res.get("rejected_documents", [])
+            ]
+            msg = (
                 f"Your Documents: {s.get('approved', 0)} approved, {s.get('pending', 0)} pending, "
                 f"{s.get('rejected', 0)} rejected. Missing required: {', '.join(missing) or 'None'}."
             )
+            if pending_docs:
+                msg += f" Pending documents: {', '.join(pending_docs)}."
+            if rejected_docs:
+                msg += f" Rejected documents & reasons: {'; '.join(rejected_docs)}."
+            sections.append(msg)
         if is_task_intent:
             task_res = await query_pending_tasks(db, current_user)
             tools_used.append("get_pending_tasks")
-            titles = [t["title"] for t in task_res.get("tasks", [])]
+            titles = [f"{t['title']} ({t['status']})" for t in task_res.get("tasks", [])]
             sections.append(
-                f"Pending tasks ({task_res.get('pending_count', 0)}): {', '.join(titles) or 'None'}."
+                f"Remaining onboarding tasks ({task_res.get('pending_count', 0)}): {', '.join(titles) or 'None'}."
             )
         if is_status_intent:
             status_res = await query_onboarding_status(db, current_user)
@@ -169,10 +209,17 @@ async def _fallback_without_groq(
             if "error" in status_res:
                 sections.append(status_res["error"])
             else:
+                bank_sum = status_res.get("bank_details_summary", {})
+                bank_line = (
+                    f" Bank details submitted: Yes ({bank_sum.get('bank_name')} · {bank_sum.get('account_number_masked')}, task status: {bank_sum.get('task_status')})."
+                    if status_res.get("bank_details_submitted")
+                    else " Bank details submitted: No."
+                )
                 sections.append(
                     f"Onboarding progress: {status_res.get('onboarding_progress', 0)}% "
                     f"({status_res.get('onboarding_status', 'not_started')}), "
                     f"tasks {status_res.get('tasks', {}).get('completed', 0)}/{status_res.get('tasks', {}).get('total', 0)} completed."
+                    + bank_line
                 )
     elif role == "MANAGER":
         if is_task_intent:

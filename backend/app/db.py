@@ -118,6 +118,7 @@ REQUIRED_COLLECTIONS = [
     "onboarding_tasks",
     "documents",
     "policies",
+    "policy_acknowledgements",
     "notifications",
     "conversations",
     "audit_logs",
@@ -207,6 +208,12 @@ async def ensure_indexes() -> None:
 
     await db["policies"].create_index([("category", ASCENDING)])
     await db["policies"].create_index([("created_at", DESCENDING)])
+
+    await db["policy_acknowledgements"].create_index(
+        [("employee_id", ASCENDING), ("policy_id", ASCENDING), ("policy_version", ASCENDING)],
+        unique=True,
+    )
+    await db["policy_acknowledgements"].create_index([("employee_id", ASCENDING), ("acknowledged_at", DESCENDING)])
 
     await db["notifications"].create_index([("user_id", ASCENDING), ("is_read", ASCENDING)])
     await db["notifications"].create_index([("user_id", ASCENDING), ("event_key", ASCENDING)])

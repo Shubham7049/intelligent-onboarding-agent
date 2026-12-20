@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from app.db import get_db
 from app.deps import parse_object_id, require_roles
 from app.models import serialize_doc
+from app.services.onboarding import redact_employee_for_role
 
 router = APIRouter(
     prefix="/manager",
@@ -37,7 +38,7 @@ async def get_assigned_employees(
 
     results = []
     for emp in employees:
-        item = serialize_doc(emp)
+        item = redact_employee_for_role(serialize_doc(emp), "MANAGER")
         eid = item["id"]
         e_tasks = [t for t in tasks if t.get("employee_id") == eid]
         e_docs = [d for d in docs if d.get("employee_id") == eid]
@@ -83,9 +84,18 @@ async def get_assigned_employee_detail(
     docs = await db["documents"].find({"employee_id": employee_id}).sort("created_at", -1).to_list(length=200)
 
     return {
-        "employee": serialize_doc(emp),
-        "tasks": [serialize_doc(t) for t in tasks],
-        "documents": [serialize_doc(d, exclude={"stored_path"}) for d in docs],
+        "employee": redact_employee_for_role(serialize_doc(emp), "MANAGER"),
+        "tasks": [serialize_doc(t, exclude={"submission_notes"}) for t in tasks],
+        "documents": [
+            {
+                "id": str(d["_id"]),
+                "title": d.get("title"),
+                "doc_type": d.get("doc_type"),
+                "status": d.get("status"),
+                "created_at": serialize_doc(d).get("created_at"),
+            }
+            for d in docs
+        ],
     }
 
 
@@ -177,17 +187,25 @@ async def get_pending_activities(
 
     pending_tasks = []
     for t in pending_tasks_raw:
-        item = serialize_doc(t)
+        item = serialize_doc(t, exclude={"submission_notes"})
         emp = emp_map.get(item.get("employee_id", ""))
         item["employee_name"] = emp["full_name"] if emp else "Unknown"
         pending_tasks.append(item)
 
     pending_docs = []
     for d in pending_docs_raw:
-        item = serialize_doc(d, exclude={"stored_path"})
-        emp = emp_map.get(item.get("employee_id", ""))
-        item["employee_name"] = emp["full_name"] if emp else "Unknown"
-        pending_docs.append(item)
+        emp = emp_map.get(d.get("employee_id", ""))
+        pending_docs.append(
+            {
+                "id": str(d["_id"]),
+                "employee_id": d.get("employee_id"),
+                "employee_name": emp["full_name"] if emp else "Unknown",
+                "title": d.get("title"),
+                "doc_type": d.get("doc_type"),
+                "status": d.get("status"),
+                "created_at": serialize_doc(d).get("created_at"),
+            }
+        )
 
     return {
         "pending_tasks": pending_tasks,

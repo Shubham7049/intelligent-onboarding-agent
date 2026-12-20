@@ -29,6 +29,7 @@ TOOL_ACTIVITY_MESSAGES = {
     "get_team_onboarding_status": "Checking team onboarding progress...",
     "get_employee_statistics": "Fetching onboarding and system statistics...",
     "get_company_policies": "Searching published company policies...",
+    "get_policy_acknowledgements": "Checking company policy acknowledgement status...",
 }
 
 
@@ -169,12 +170,23 @@ async def query_employee_details(
                     "authorized": False,
                     "error": "Access denied: employees cannot search other employees' records.",
                 }
+        bank = own_emp.get("bank_details")
+        safe_bank = None
+        if isinstance(bank, dict):
+            safe_bank = {
+                "bank_name": bank.get("bank_name"),
+                "account_number_masked": bank.get("account_number_masked"),
+                "ifsc_code": bank.get("ifsc_code"),
+                "account_type": bank.get("account_type"),
+                "branch_name": bank.get("branch_name"),
+            }
         return {
             "authorized": True,
             "employee": {
                 "id": own_id,
                 "full_name": own_emp.get("full_name"),
                 "email": own_emp.get("email"),
+                "personal_email": own_emp.get("personal_email", ""),
                 "phone": own_emp.get("phone", ""),
                 "department": own_emp.get("department"),
                 "designation": own_emp.get("designation") or own_emp.get("job_title"),
@@ -184,6 +196,9 @@ async def query_employee_details(
                 "manager_name": mgr_names.get(own_emp.get("manager_id") or "", "Unassigned"),
                 "onboarding_status": own_emp.get("onboarding_status", "not_started"),
                 "onboarding_progress": own_emp.get("onboarding_progress", 0),
+                "personal_info_submitted": bool(own_emp.get("personal_info_submitted")),
+                "bank_details_submitted": bool(own_emp.get("bank_details_submitted") or safe_bank),
+                "bank_details": safe_bank,
             },
         }
 
@@ -227,7 +242,7 @@ async def query_employee_details(
                 "id": str(e["_id"]),
                 "full_name": e.get("full_name"),
                 "email": e.get("email"),
-                "phone": e.get("phone", ""),
+                **({"phone": e.get("phone", "")} if role == "HR" else {}),
                 "department": e.get("department"),
                 "designation": e.get("designation") or e.get("job_title"),
                 "joining_date": e.get("joining_date") or e.get("start_date"),
@@ -236,6 +251,16 @@ async def query_employee_details(
                 "manager_name": mgr_names.get(e.get("manager_id") or "", "Unassigned"),
                 "onboarding_status": e.get("onboarding_status", "not_started"),
                 "onboarding_progress": e.get("onboarding_progress", 0),
+                **(
+                    {
+                        "personal_info_submitted": bool(e.get("personal_info_submitted")),
+                        "bank_details_submitted": bool(e.get("bank_details_submitted")),
+                        "bank_account_masked": (e.get("bank_details") or {}).get("account_number_masked")
+                        or (f"XXXX{e.get('bank_account_last4')}" if e.get("bank_account_last4") else ""),
+                    }
+                    if role == "HR"
+                    else {}
+                ),
             }
             for e in emps[:25]
         ],
@@ -262,15 +287,34 @@ async def query_onboarding_status(
             }
         tasks = await db["onboarding_tasks"].find({"employee_id": own_id}).to_list(length=200)
         docs = await db["documents"].find({"employee_id": own_id}).to_list(length=200)
+        published_policies = await db["policies"].find({"is_published": {"$ne": False}}).to_list(length=200)
+        acks = await db["policy_acknowledgements"].find({"employee_id": own_id}).to_list(length=500)
+        ack_keys = {(a.get("policy_id"), int(a.get("policy_version", 1))) for a in acks}
+        ack_count = sum(1 for p in published_policies if (str(p["_id"]), int(p.get("version", 1))) in ack_keys)
         total_tasks = len(tasks)
         completed_tasks = sum(1 for t in tasks if t.get("status") == "completed")
         progress = round((completed_tasks / total_tasks) * 100) if total_tasks else 0
+        bank_doc = own_emp.get("bank_details")
+        bank_task = next((t for t in tasks if t.get("task_type") == "bank_details"), None)
         return {
             "authorized": True,
             "employee_name": own_emp.get("full_name"),
             "joining_date": own_emp.get("joining_date") or own_emp.get("start_date"),
             "onboarding_status": own_emp.get("onboarding_status", "not_started"),
             "onboarding_progress": progress,
+            "personal_info_submitted": bool(own_emp.get("personal_info_submitted")),
+            "bank_details_submitted": bool(own_emp.get("bank_details_submitted") or bank_doc),
+            "bank_details_summary": {
+                "bank_name": (bank_doc or {}).get("bank_name") or own_emp.get("bank_name", ""),
+                "account_number_masked": (bank_doc or {}).get("account_number_masked", ""),
+                "task_status": bank_task.get("status") if bank_task else "unknown",
+            },
+            "policy_acknowledgements": {
+                "total_published": len(published_policies),
+                "acknowledged": ack_count,
+                "pending": max(0, len(published_policies) - ack_count),
+                "all_acknowledged": len(published_policies) > 0 and ack_count == len(published_policies),
+            },
             "tasks": {
                 "total": total_tasks,
                 "completed": completed_tasks,
@@ -433,6 +477,7 @@ async def query_pending_tasks(
                 "employee_name": emp.get("full_name", "Unknown"),
                 "department": emp.get("department", ""),
                 "title": t.get("title"),
+                "task_type": t.get("task_type", "general"),
                 "category": t.get("category"),
                 "status": t.get("status"),
                 "priority": t.get("priority"),
@@ -440,6 +485,7 @@ async def query_pending_tasks(
                 "is_overdue": overdue,
                 "due_before_joining": before_joining,
                 "requires_hr_verification": bool(t.get("requires_hr_verification")),
+                **({"submission_notes": t.get("submission_notes", "")} if role != "MANAGER" else {}),
                 "rejection_reason": t.get("rejection_reason", ""),
             }
         )
@@ -497,6 +543,21 @@ async def query_document_status(
                 "approved": sum(1 for d in all_own_docs if d.get("status") == "approved"),
                 "rejected": sum(1 for d in all_own_docs if d.get("status") == "rejected"),
             },
+            "pending_documents": [
+                {"id": str(d["_id"]), "title": d.get("title"), "doc_type": d.get("doc_type")}
+                for d in all_own_docs
+                if d.get("status") == "pending"
+            ],
+            "rejected_documents": [
+                {
+                    "id": str(d["_id"]),
+                    "title": d.get("title"),
+                    "doc_type": d.get("doc_type"),
+                    "rejection_reason": d.get("rejection_reason") or d.get("review_notes", ""),
+                }
+                for d in all_own_docs
+                if d.get("status") == "rejected"
+            ],
             "documents": [
                 {
                     "id": str(d["_id"]),
@@ -504,6 +565,7 @@ async def query_document_status(
                     "doc_type": d.get("doc_type"),
                     "file_name": d.get("file_name"),
                     "status": d.get("status"),
+                    "submission_notes": d.get("submission_notes", ""),
                     "rejection_reason": d.get("rejection_reason") or d.get("review_notes", ""),
                 }
                 for d in docs
@@ -566,10 +628,17 @@ async def query_document_status(
                 "employee_id": d.get("employee_id"),
                 "employee_name": emp_map.get(d.get("employee_id", ""), {}).get("full_name", "Unknown"),
                 "department": emp_map.get(d.get("employee_id", ""), {}).get("department", ""),
-                "title": d.get("title"),
+                "title": d.get("doc_type") if role == "MANAGER" else d.get("title"),
                 "doc_type": d.get("doc_type"),
                 "status": d.get("status"),
-                "rejection_reason": d.get("rejection_reason") or d.get("review_notes", ""),
+                **(
+                    {
+                        "submission_notes": d.get("submission_notes", ""),
+                        "rejection_reason": d.get("rejection_reason") or d.get("review_notes", ""),
+                    }
+                    if role == "HR"
+                    else {}
+                ),
             }
             for d in filtered[:40]
         ],
@@ -855,6 +924,92 @@ async def query_company_policies(
     }
 
 
+class PolicyAcknowledgementInput(BaseModel):
+    employee_id: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Optional employee ID (HR only; employees automatically check their own acknowledgements).",
+    )
+
+
+async def query_policy_acknowledgements(
+    db: Any,
+    current_user: dict[str, Any],
+    *,
+    employee_id: str | None = None,
+) -> dict[str, Any]:
+    """Check which published company policies the employee has acknowledged and which remain pending."""
+    role = current_user.get("role")
+    if role == "ADMIN":
+        return {
+            "authorized": False,
+            "error": "Access denied: administrators do not access individual employee policy acknowledgements.",
+        }
+
+    if role == "EMPLOYEE":
+        own_emp = await _get_authenticated_employee(db, current_user)
+        if not own_emp:
+            return {"authorized": True, "error": "No employee profile found for your account."}
+        own_id = str(own_emp["_id"])
+        if employee_id and employee_id.strip() not in {own_id, current_user["id"]}:
+            return {
+                "authorized": False,
+                "error": "Access denied: employees may only view their own policy acknowledgements.",
+            }
+        target_emp = own_emp
+    elif role == "MANAGER":
+        return {
+            "authorized": False,
+            "error": "Access denied: individual policy acknowledgement records are restricted to Employees and HR.",
+        }
+    elif role == "HR":
+        if not employee_id or not employee_id.strip():
+            return {"authorized": True, "error": "Please provide an employee_id to inspect HR acknowledgement records."}
+        oid = _safe_oid(employee_id)
+        if not oid:
+            return {"authorized": True, "error": "Invalid employee ID format."}
+        target_emp = await db["employees"].find_one({"_id": oid})
+        if not target_emp:
+            return {"authorized": True, "error": "Employee record not found."}
+    else:
+        return {"authorized": False, "error": "Access denied."}
+
+    emp_id = str(target_emp["_id"])
+    published = await db["policies"].find({"is_published": {"$ne": False}}).sort("created_at", -1).to_list(length=200)
+    acks = await db["policy_acknowledgements"].find({"employee_id": emp_id}).to_list(length=500)
+    ack_map = {(a.get("policy_id"), int(a.get("policy_version", 1))): a for a in acks}
+
+    acknowledged_list = []
+    pending_list = []
+    for p in published:
+        pid = str(p["_id"])
+        pver = int(p.get("version", 1))
+        ack_doc = ack_map.get((pid, pver))
+        if ack_doc:
+            ts = ack_doc.get("acknowledged_at")
+            acknowledged_list.append(
+                {
+                    "policy_id": pid,
+                    "title": p.get("title"),
+                    "version": pver,
+                    "acknowledged_at": ts.isoformat() if isinstance(ts, datetime) else str(ts or ""),
+                }
+            )
+        else:
+            pending_list.append({"policy_id": pid, "title": p.get("title"), "version": pver})
+
+    return {
+        "authorized": True,
+        "employee_name": target_emp.get("full_name"),
+        "total_published": len(published),
+        "acknowledged_count": len(acknowledged_list),
+        "pending_count": len(pending_list),
+        "all_acknowledged": len(published) > 0 and len(pending_list) == 0,
+        "acknowledged_policies": acknowledged_list,
+        "pending_policies": pending_list,
+    }
+
+
 def build_authorized_tools(db: Any, current_user: dict[str, Any]) -> list[Any]:
     """Build the 6 required LangChain tools + policy search bound to the authenticated user."""
 
@@ -930,6 +1085,12 @@ def build_authorized_tools(db: Any, current_user: dict[str, Any]) -> list[Any]:
         res = await query_company_policies(db, current_user, query=query)
         return json.dumps(res, ensure_ascii=False)
 
+    @tool("get_policy_acknowledgements", args_schema=PolicyAcknowledgementInput)
+    async def get_policy_acknowledgements(employee_id: str | None = None) -> str:
+        """Check whether the authenticated employee has read and acknowledged all published company policies, including policy versions, timestamps, and any remaining pending policies."""
+        res = await query_policy_acknowledgements(db, current_user, employee_id=employee_id)
+        return json.dumps(res, ensure_ascii=False)
+
     return [
         get_employee_details,
         get_onboarding_status,
@@ -938,4 +1099,5 @@ def build_authorized_tools(db: Any, current_user: dict[str, Any]) -> list[Any]:
         get_team_onboarding_status,
         get_employee_statistics,
         get_company_policies,
+        get_policy_acknowledgements,
     ]

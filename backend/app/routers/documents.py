@@ -26,6 +26,7 @@ async def upload_or_reupload_document(
     title: str = Form(..., min_length=2, max_length=120),
     doc_type: str = Form(..., min_length=2, max_length=60),
     replace_document_id: str | None = Form(default=None),
+    submission_notes: str | None = Form(default=None, max_length=1000),
     file: UploadFile = File(...),
     current_user: dict[str, Any] = Depends(require_roles("EMPLOYEE")),
 ) -> dict[str, Any]:
@@ -52,6 +53,7 @@ async def upload_or_reupload_document(
             )
 
         old_stored_path = existing.get("stored_path")
+        note_clean = (submission_notes or "").strip()
         await db["documents"].update_one(
             {"_id": rep_oid},
             {
@@ -62,6 +64,7 @@ async def upload_or_reupload_document(
                     "stored_path": str(stored_path),
                     "mime_type": mime_type,
                     "file_size": file_size,
+                    "submission_notes": note_clean,
                     "status": "pending",
                     "review_notes": "",
                     "rejection_reason": "",
@@ -75,6 +78,7 @@ async def upload_or_reupload_document(
         doc_id = str(rep_oid)
         action_name = "EMPLOYEE_REUPLOAD_DOCUMENT"
     else:
+        note_clean = (submission_notes or "").strip()
         res = await db["documents"].insert_one(
             {
                 "employee_id": emp_id,
@@ -85,6 +89,7 @@ async def upload_or_reupload_document(
                 "stored_path": str(stored_path),
                 "mime_type": mime_type,
                 "file_size": file_size,
+                "submission_notes": note_clean,
                 "status": "pending",
                 "review_notes": "",
                 "rejection_reason": "",
@@ -102,6 +107,7 @@ async def upload_or_reupload_document(
         employee_id=emp_id,
         doc_type=doc_type.strip(),
         document_id=doc_id,
+        submission_notes=note_clean if note_clean else None,
     )
 
     hr_users = await db["users"].find({"role": "HR", "is_active": True}).to_list(length=50)
@@ -192,12 +198,11 @@ async def download_document_authenticated(
         emp = await db["employees"].find_one({"user_id": current_user["id"]})
         if not emp or str(emp["_id"]) != doc.get("employee_id"):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
-    elif role == "MANAGER":
-        emp = await db["employees"].find_one({"_id": parse_object_id(doc["employee_id"], "employee ID")})
-        if not emp or emp.get("manager_id") != current_user["id"]:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
     elif role not in {"HR", "ADMIN"}:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only HR/Admin or the owning employee can download confidential onboarding documents.",
+        )
 
     safe_path = resolve_safe_stored_path(doc["stored_path"])
     return FileResponse(

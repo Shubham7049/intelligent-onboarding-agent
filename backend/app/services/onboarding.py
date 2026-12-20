@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -411,12 +413,151 @@ DOC_TYPE_ALIASES = {
     "id proof": "identity proof",
     "education certificate": "educational certificates",
     "educational certificate": "educational certificates",
+    "cancelled cheque": "bank details",
+    "bank passbook": "bank details",
+    "bank proof": "bank details",
+    "bank details": "bank details",
+}
+
+CONFIDENTIAL_MANAGER_FIELDS = {
+    "bank_details",
+    "bank_details_submitted",
+    "bank_name",
+    "bank_account_last4",
+    "bank_account_masked",
+    "personal_email",
+    "date_of_birth",
+    "current_address",
+    "permanent_address",
+    "address",
+    "emergency_contact",
+    "emergency_contact_name",
+    "emergency_contact_relationship",
+    "emergency_contact_phone",
+    "personal_info_submitted",
 }
 
 
 def _canonical_doc_type(doc_type: str) -> str:
-    norm = doc_type.strip().lower()
+    norm = re.sub(r"\s+", " ", (doc_type or "").strip().lower())
     return DOC_TYPE_ALIASES.get(norm, norm)
+
+
+def mask_account_number(account_number: str) -> str:
+    digits = re.sub(r"[\s-]+", "", account_number.strip())
+    if len(digits) <= 4:
+        return "XXXX" + digits
+    return ("X" * max(4, len(digits) - 4)) + digits[-4:]
+
+
+def hash_sensitive_value(raw_value: str) -> str:
+    secret = get_settings().JWT_SECRET.encode("utf-8")
+    return hmac.new(secret, raw_value.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def redact_employee_for_role(emp_dict: dict[str, Any] | None, role: str | None) -> dict[str, Any] | None:
+    """Ensure bank account hashes/secrets are never returned, and confidential PII/financial info is stripped for Managers."""
+    if emp_dict is None:
+        return None
+    cleaned = dict(emp_dict)
+    cleaned.pop("activation_token_hash", None)
+
+    bank_details = cleaned.get("bank_details")
+    if isinstance(bank_details, dict):
+        safe_bank = dict(bank_details)
+        safe_bank.pop("account_number", None)
+        safe_bank.pop("account_number_hash", None)
+        cleaned["bank_details"] = safe_bank
+
+    if role == "MANAGER":
+        for field in CONFIDENTIAL_MANAGER_FIELDS:
+            cleaned.pop(field, None)
+    return cleaned
+
+
+async def recompute_doc_task_status(
+    db: Any,
+    *,
+    employee_id: str,
+    doc_type: str,
+    latest_document_id: str | None = None,
+    submission_notes: str | None = None,
+) -> None:
+    """Recompute linked onboarding task state across all uploaded documents of that doc_type."""
+    canonical_target = _canonical_doc_type(doc_type)
+    if not canonical_target:
+        return
+
+    tasks = await db["onboarding_tasks"].find({"employee_id": employee_id}).to_list(length=100)
+    target_task = None
+    for task in tasks:
+        task_doc_type = _canonical_doc_type(task.get("doc_type") or "")
+        if task_doc_type and task_doc_type == canonical_target:
+            target_task = task
+            break
+        if canonical_target == "bank details" and task.get("task_type") == "bank_details":
+            target_task = task
+            break
+
+    if not target_task:
+        return
+
+    all_docs = await db["documents"].find({"employee_id": employee_id}).to_list(length=500)
+    matching_docs = [
+        d for d in all_docs if _canonical_doc_type(d.get("doc_type") or "") == canonical_target
+    ]
+
+    now = datetime.now(timezone.utc)
+    rejected_docs = [d for d in matching_docs if d.get("status") == "rejected"]
+    pending_docs = [d for d in matching_docs if d.get("status") == "pending"]
+    approved_docs = [d for d in matching_docs if d.get("status") == "approved"]
+
+    updates: dict[str, Any] = {"updated_at": now}
+    if submission_notes is not None and submission_notes.strip():
+        updates["submission_notes"] = submission_notes.strip()
+    if latest_document_id:
+        updates["document_id"] = latest_document_id
+
+    if target_task.get("task_type") == "bank_details":
+        emp_oid = parse_object_id(employee_id, "employee ID")
+        emp = await db["employees"].find_one({"_id": emp_oid})
+        bank_submitted = bool(emp and (emp.get("bank_details_submitted") or emp.get("bank_details")))
+        if rejected_docs:
+            reasons = [
+                f"{d.get('title', 'Bank Proof')}: {d.get('rejection_reason') or d.get('review_notes') or 'Rejected'}"
+                for d in rejected_docs
+            ]
+            updates["status"] = "rejected"
+            updates["rejection_reason"] = "; ".join(reasons)
+            updates["completed_at"] = None
+        elif pending_docs or (matching_docs and not bank_submitted):
+            updates["status"] = "submitted"
+            updates["rejection_reason"] = ""
+            updates["completed_at"] = None
+        elif bank_submitted:
+            updates["status"] = "completed"
+            updates["rejection_reason"] = ""
+            updates["completed_at"] = now
+    else:
+        if rejected_docs:
+            reasons = [
+                f"{d.get('title', 'Document')}: {d.get('rejection_reason') or d.get('review_notes') or 'Rejected'}"
+                for d in rejected_docs
+            ]
+            updates["status"] = "rejected"
+            updates["rejection_reason"] = "; ".join(reasons)
+            updates["completed_at"] = None
+        elif pending_docs:
+            updates["status"] = "submitted"
+            updates["rejection_reason"] = ""
+            updates["completed_at"] = None
+        elif approved_docs and len(approved_docs) == len(matching_docs):
+            updates["status"] = "completed"
+            updates["rejection_reason"] = ""
+            updates["completed_at"] = now
+
+    await db["onboarding_tasks"].update_one({"_id": target_task["_id"]}, {"$set": updates})
+    await recalculate_employee_progress(db, employee_id)
 
 
 async def sync_task_on_document_upload(
@@ -425,27 +566,16 @@ async def sync_task_on_document_upload(
     employee_id: str,
     doc_type: str,
     document_id: str,
+    submission_notes: str | None = None,
 ) -> None:
-    """When an employee uploads a required proof document, mark the matching checklist task submitted."""
-    tasks = await db["onboarding_tasks"].find({"employee_id": employee_id}).to_list(length=100)
-    normalized_type = _canonical_doc_type(doc_type)
-    now = datetime.now(timezone.utc)
-    for task in tasks:
-        task_doc_type = _canonical_doc_type(task.get("doc_type") or "")
-        if task_doc_type and task_doc_type == normalized_type:
-            await db["onboarding_tasks"].update_one(
-                {"_id": task["_id"]},
-                {
-                    "$set": {
-                        "status": "submitted",
-                        "document_id": document_id,
-                        "rejection_reason": "",
-                        "updated_at": now,
-                    }
-                },
-            )
-            await recalculate_employee_progress(db, employee_id)
-            return
+    """When an employee uploads or re-uploads a document, update the linked task cleanly."""
+    await recompute_doc_task_status(
+        db,
+        employee_id=employee_id,
+        doc_type=doc_type,
+        latest_document_id=document_id,
+        submission_notes=submission_notes,
+    )
 
 
 async def sync_task_on_document_verification(
@@ -455,34 +585,61 @@ async def sync_task_on_document_verification(
     decision: str,
     reason: str,
 ) -> None:
-    """When HR approves/rejects a document, update the linked onboarding task and progress."""
+    """When HR approves/rejects a document, recompute the linked onboarding task and progress."""
     employee_id = doc["employee_id"]
     doc_id = str(doc["_id"])
-    doc_type = _canonical_doc_type(doc.get("doc_type") or "")
+    doc_type = doc.get("doc_type") or ""
+    await recompute_doc_task_status(
+        db,
+        employee_id=employee_id,
+        doc_type=doc_type,
+        latest_document_id=doc_id,
+    )
+
+
+async def sync_policy_acknowledgement_task(
+    db: Any,
+    *,
+    employee_id: str,
+    submission_notes: str | None = None,
+) -> dict[str, Any]:
+    """Check whether employee has acknowledged all current versions of published policies and update task."""
+    published = await db["policies"].find({"is_published": {"$ne": False}}).to_list(length=500)
+    acks = await db["policy_acknowledgements"].find({"employee_id": employee_id}).to_list(length=1000)
+
+    ack_keys = {(a.get("policy_id"), int(a.get("policy_version", 1))) for a in acks}
+    pending_policies = []
+    acknowledged_count = 0
+    for p in published:
+        pid = str(p["_id"])
+        pver = int(p.get("version", 1))
+        if (pid, pver) in ack_keys:
+            acknowledged_count += 1
+        else:
+            pending_policies.append({"policy_id": pid, "title": p.get("title", "Policy"), "version": pver})
+
+    all_acknowledged = len(published) > 0 and len(pending_policies) == 0
+
     tasks = await db["onboarding_tasks"].find({"employee_id": employee_id}).to_list(length=100)
+    policy_task = next((t for t in tasks if t.get("task_type") == "policy_ack"), None)
     now = datetime.now(timezone.utc)
+    if policy_task:
+        updates: dict[str, Any] = {"updated_at": now}
+        if submission_notes is not None and submission_notes.strip():
+            updates["submission_notes"] = submission_notes.strip()
+        if all_acknowledged:
+            updates["status"] = "completed"
+            updates["completed_at"] = now
+            updates["rejection_reason"] = ""
+        elif acknowledged_count > 0 and policy_task.get("status") == "pending":
+            updates["status"] = "in_progress"
+            updates["completed_at"] = None
+        await db["onboarding_tasks"].update_one({"_id": policy_task["_id"]}, {"$set": updates})
+        await recalculate_employee_progress(db, employee_id)
 
-    for task in tasks:
-        matches_id = task.get("document_id") == doc_id
-        matches_type = _canonical_doc_type(task.get("doc_type") or "") == doc_type and bool(doc_type)
-        if matches_id or matches_type:
-            if decision == "approved":
-                updates = {
-                    "status": "completed",
-                    "document_id": doc_id,
-                    "rejection_reason": "",
-                    "completed_at": now,
-                    "updated_at": now,
-                }
-            else:
-                updates = {
-                    "status": "rejected",
-                    "document_id": doc_id,
-                    "rejection_reason": reason,
-                    "completed_at": None,
-                    "updated_at": now,
-                }
-            await db["onboarding_tasks"].update_one({"_id": task["_id"]}, {"$set": updates})
-            break
-
-    await recalculate_employee_progress(db, employee_id)
+    return {
+        "published_count": len(published),
+        "acknowledged_count": acknowledged_count,
+        "all_acknowledged": all_acknowledged,
+        "pending_policies": pending_policies,
+    }

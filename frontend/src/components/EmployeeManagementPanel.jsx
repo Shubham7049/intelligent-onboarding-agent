@@ -564,6 +564,97 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
             </button>
           </div>
 
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mt-4 text-xs">
+            <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-100 space-y-1">
+              <p className="font-semibold uppercase tracking-wider text-[11px] text-slate-500">
+                Personal &amp; Emergency Details
+              </p>
+              <p className="text-slate-700">
+                Personal Email: {selectedDetail.employee.personal_email || 'Not submitted'} · DOB:{' '}
+                {selectedDetail.employee.date_of_birth || 'Not submitted'}
+              </p>
+              <p className="text-slate-700">
+                Current Address:{' '}
+                {selectedDetail.employee.current_address ||
+                  selectedDetail.employee.address ||
+                  'Not submitted'}
+              </p>
+              <p className="text-slate-700">
+                Permanent Address:{' '}
+                {selectedDetail.employee.permanent_address || 'Not submitted'}
+              </p>
+              <p className="text-slate-700">
+                Emergency Contact:{' '}
+                {selectedDetail.employee.emergency_contact_name
+                  ? `${selectedDetail.employee.emergency_contact_name} (${selectedDetail.employee.emergency_contact_relationship || 'Contact'}) · ${selectedDetail.employee.emergency_contact_phone || ''}`
+                  : selectedDetail.employee.emergency_contact || 'Not submitted'}
+              </p>
+            </div>
+
+            <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-100 space-y-1">
+              <p className="font-semibold uppercase tracking-wider text-[11px] text-slate-500">
+                Payroll Bank Details (Masked)
+              </p>
+              {selectedDetail.employee.bank_details ? (
+                <>
+                  <p className="font-semibold text-slate-800">
+                    {selectedDetail.employee.bank_details.bank_name} —{' '}
+                    <span className="font-mono">
+                      {selectedDetail.employee.bank_details.account_number_masked}
+                    </span>
+                  </p>
+                  <p className="text-slate-700">
+                    Holder: {selectedDetail.employee.bank_details.account_holder_name} · Type:{' '}
+                    {selectedDetail.employee.bank_details.account_type}
+                  </p>
+                  <p className="text-slate-700">
+                    IFSC:{' '}
+                    <span className="font-mono">
+                      {selectedDetail.employee.bank_details.ifsc_code}
+                    </span>{' '}
+                    · Branch: {selectedDetail.employee.bank_details.branch_name}
+                  </p>
+                </>
+              ) : selectedDetail.employee.bank_name ? (
+                <p className="text-slate-700">
+                  {selectedDetail.employee.bank_name} (XXXX
+                  {selectedDetail.employee.bank_account_last4 || '****'})
+                </p>
+              ) : (
+                <p className="text-slate-500">Bank details not submitted yet.</p>
+              )}
+            </div>
+          </div>
+
+          {selectedDetail.policy_acknowledgements &&
+            selectedDetail.policy_acknowledgements.length > 0 && (
+              <div className="mt-4">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
+                  Policy Acknowledgements ({selectedDetail.policy_acknowledgements.length})
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                  {selectedDetail.policy_acknowledgements.map((pa) => (
+                    <div
+                      key={`${pa.policy_id}-${pa.policy_version}`}
+                      className="p-2.5 rounded-lg bg-slate-50 border border-slate-100 flex items-center justify-between gap-2"
+                    >
+                      <div>
+                        <p className="font-medium text-slate-800">
+                          {pa.title} (v{pa.policy_version})
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          {pa.acknowledged && pa.acknowledged_at
+                            ? `Acknowledged ${new Date(pa.acknowledged_at).toLocaleString()}`
+                            : 'Pending acknowledgement'}
+                        </p>
+                      </div>
+                      <StatusBadge value={pa.acknowledged ? 'approved' : 'pending'} />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mt-4">
             <div>
               <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
@@ -631,10 +722,17 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
                         </div>
                         <StatusBadge value={d.status} />
                       </div>
-                      {(d.rejection_reason || d.review_notes) && (
-                        <p className="text-[11px] text-slate-600">
-                          Notes: {d.rejection_reason || d.review_notes}
-                        </p>
+                      {(d.submission_notes || d.rejection_reason || d.review_notes) && (
+                        <div className="space-y-0.5 text-[11px]">
+                          {d.submission_notes && (
+                            <p className="text-indigo-700">Employee Note: {d.submission_notes}</p>
+                          )}
+                          {(d.rejection_reason || d.review_notes) && (
+                            <p className="text-slate-600">
+                              Review Notes: {d.rejection_reason || d.review_notes}
+                            </p>
+                          )}
+                        </div>
                       )}
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button

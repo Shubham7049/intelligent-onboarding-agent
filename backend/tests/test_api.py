@@ -62,7 +62,8 @@ def test_health_and_unauthenticated_rejection(client: TestClient):
     assert health.status_code == 200
     body = health.json()
     assert body["status"] == "ok"
-    assert len(body["collections"]) == 8
+    assert len(body["collections"]) == 9
+    assert "policy_acknowledgements" in body["collections"]
 
     assert client.get("/api/v1/auth/me").status_code == 401
     assert client.get("/api/v1/admin/stats").status_code == 401
