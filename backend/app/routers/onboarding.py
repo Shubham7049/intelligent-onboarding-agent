@@ -11,6 +11,7 @@ from app.models import CreateTaskRequest, UpdateTaskStatusRequest, serialize_doc
 from app.services.audit import create_notification, log_audit, recalculate_employee_progress
 from app.services.onboarding import (
     _canonical_doc_type,
+    assert_hr_or_admin_employee_access,
     check_upcoming_task_deadlines,
     create_custom_onboarding_task,
     enrich_task_metadata,
@@ -69,6 +70,8 @@ async def get_employee_onboarding_tasks(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Employees may only view their own onboarding tasks.",
         )
+    if role == "HR":
+        assert_hr_or_admin_employee_access(emp, current_user)
 
     tasks = (
         await db["onboarding_tasks"]
@@ -167,7 +170,12 @@ async def _update_task_handler(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Employees cannot mark tasks as rejected.",
             )
-    elif role not in {"HR", "ADMIN"}:
+    elif role == "HR":
+        emp = await db["employees"].find_one({"_id": parse_object_id(emp_id, "employee ID")})
+        if not emp:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
+        assert_hr_or_admin_employee_access(emp, current_user)
+    elif role != "ADMIN":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You are not permitted to modify onboarding tasks.",
@@ -241,7 +249,14 @@ async def update_task_submission_notes(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You may only add notes to your own onboarding tasks.",
             )
-    elif role not in {"HR", "ADMIN"}:
+    elif role == "HR":
+        emp = await db["employees"].find_one(
+            {"_id": parse_object_id(task["employee_id"], "employee ID")}
+        )
+        if not emp:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
+        assert_hr_or_admin_employee_access(emp, current_user)
+    elif role != "ADMIN":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You are not permitted to update task notes.",

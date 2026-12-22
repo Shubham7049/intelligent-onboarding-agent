@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import operator
+import re
 from typing import Annotated, Any, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -65,9 +66,29 @@ def build_langgraph_agent(llm_with_tools: Any, tools: list[Any], *, max_iteratio
 def _role_system_prompt(current_user: dict[str, Any]) -> str:
     role = current_user.get("role", "EMPLOYEE")
     name = current_user.get("full_name", "User")
+    role_scope_notes = {
+        "ADMIN": (
+            " As ADMIN, you have organization-wide visibility into employee directories, onboarding progress, "
+            "system user statistics, and HR workload distribution via get_employee_details, get_onboarding_status, "
+            "and get_employee_statistics, while private employee documents remain restricted."
+        ),
+        "HR": (
+            " For HR representatives, all employee details, document statuses, pending tasks, and onboarding analytics "
+            "are strictly limited to employees assigned to you (never attempt to infer or expose unassigned, organization-wide, "
+            "or other HR reps' employees)."
+        ),
+        "MANAGER": (
+            " As MANAGER, your visibility is strictly restricted to employees directly assigned to you via manager_id."
+        ),
+        "EMPLOYEE": (
+            " As EMPLOYEE, you may only access your own onboarding profile, tasks, documents, policy acknowledgements, "
+            "and published company policies."
+        ),
+    }
+    hr_scope_note = role_scope_notes.get(role, "")
     return (
         f"You are the Intelligent Onboarding Assistant for an enterprise HRMS platform. "
-        f"The authenticated user is {name} with role {role}. "
+        f"The authenticated user is {name} with role {role}.{hr_scope_note} "
         "Always use the provided authorized tools to retrieve real data before answering. "
         "Use get_company_policies for company policy content questions, get_policy_acknowledgements "
         "to check whether company policies have been read and acknowledged, get_document_status to check "
@@ -268,12 +289,41 @@ async def _fallback_without_groq(
                 f"Team size: {team_res.get('team_size', 0)}, average progress: {team_res.get('average_progress', 0)}%."
             )
     elif role == "HR":
+        is_org_wide_req = any(
+            w in q
+            for w in (
+                "organization-wide",
+                "organization wide",
+                "entire organization",
+                "company-wide",
+                "other hr",
+                "another hr",
+                "all hr",
+                "unassigned employee",
+            )
+        )
+        if is_org_wide_req:
+            sections.append(
+                "Access restricted: HR analytics, employee searches, and document checks cover only employees assigned to your HR account."
+            )
+        is_list_or_search_emp = any(
+            w in q for w in ("list", "show", "all employee", "my employee", "assigned employee", "detail", "find", "search")
+        )
+        if is_list_or_search_emp:
+            emp_res = await query_employee_details(db, current_user)
+            tools_used.append("get_employee_details")
+            emp_names = [f"{e['full_name']} ({e['department']}, {e['onboarding_progress']}%)" for e in emp_res.get("employees", [])]
+            sections.append(
+                f"Assigned Employees ({emp_res.get('count', 0)}): {', '.join(emp_names) or 'None'}."
+            )
         if is_doc_intent:
             doc_res = await query_document_status(db, current_user, status_filter="pending")
             tools_used.append("get_document_status")
             s = doc_res.get("summary", {})
+            pending_names = doc_res.get("employees_with_pending_documents", [])
             sections.append(
-                f"Documents: {s.get('pending', 0)} pending, {s.get('approved', 0)} approved, {s.get('rejected', 0)} rejected."
+                f"Assigned Documents: {s.get('pending', 0)} pending, {s.get('approved', 0)} approved, {s.get('rejected', 0)} rejected. "
+                f"Assigned employees with pending documents: {', '.join(pending_names) or 'None'}."
             )
         if is_task_intent:
             task_res = await query_pending_tasks(db, current_user, overdue_only=("overdue" in q))
@@ -281,26 +331,43 @@ async def _fallback_without_groq(
             sections.append(
                 f"Incomplete tasks: {task_res.get('pending_count', 0)} (overdue: {task_res.get('overdue_count', 0)})."
             )
-        if is_status_intent:
+        if is_status_intent or (not is_doc_intent and not is_task_intent and not is_list_or_search_emp and not is_policy_intent):
             stat_res = await query_employee_statistics(db, current_user)
             tools_used.append("get_employee_statistics")
             sections.append(
-                f"Total employees: {stat_res.get('total_employees', 0)}, average progress: {stat_res.get('average_progress', 0)}%."
+                f"Total employees: {stat_res.get('total_employees', 0)} (assigned to you), average progress: {stat_res.get('average_progress', 0)}%."
             )
     elif role == "ADMIN":
         if is_doc_intent:
             doc_res = await query_document_status(db, current_user)
             tools_used.append("get_document_status")
             sections.append(doc_res.get("error", "Access denied."))
-        elif is_status_intent:
-            stat_res = await query_employee_statistics(db, current_user)
-            tools_used.append("get_employee_statistics")
-            u = stat_res.get("users", {})
-            by_role = u.get("by_role", {})
-            sections.append(
-                f"System users: {u.get('total', 0)} total ({u.get('active', 0)} active, {u.get('inactive', 0)} inactive) — "
-                f"HR: {by_role.get('HR', 0)}, Managers: {by_role.get('MANAGER', 0)}, Employees: {by_role.get('EMPLOYEE', 0)}."
-            )
+        else:
+            is_emp_query = any(w in q for w in ("employee", "search", "find", "list", "onboarding progress"))
+            if is_emp_query:
+                emp_res = await query_employee_details(db, current_user)
+                tools_used.append("get_employee_details")
+                names = [f"{e['full_name']} (HR: {e.get('hr_name', 'Unassigned')}, {e['onboarding_progress']}%)" for e in emp_res.get("employees", [])]
+                sections.append(
+                    f"Organization Employees ({emp_res.get('count', 0)}): {', '.join(names) or 'None'}."
+                )
+            if is_status_intent or "workload" in q or "hr" in q or not is_policy_intent:
+                stat_res = await query_employee_statistics(db, current_user)
+                tools_used.append("get_employee_statistics")
+                u = stat_res.get("users", {})
+                by_role = u.get("by_role", {})
+                wl = stat_res.get("hr_workload", {})
+                onb = stat_res.get("onboarding_summary", {})
+                hr_summary = [
+                    f"{r['full_name']}: {r['assigned_employees']} assigned, {r['pending_documents']} pending docs"
+                    for r in wl.get("hr_representatives", [])
+                ]
+                sections.append(
+                    f"System users: {u.get('total', 0)} total ({u.get('active', 0)} active, {u.get('inactive', 0)} inactive) — "
+                    f"HR: {by_role.get('HR', 0)}, Managers: {by_role.get('MANAGER', 0)}, Employees: {by_role.get('EMPLOYEE', 0)}. "
+                    f"Organization onboarding progress: {onb.get('average_progress', 0)}% across {onb.get('total_employees', 0)} employees. "
+                    f"HR Workload (unassigned: {wl.get('unassigned_employees', 0)}): {'; '.join(hr_summary) or 'None'}."
+                )
 
     dedup_tools = list(dict.fromkeys(tools_used))
     activities = [TOOL_ACTIVITY_MESSAGES.get(t, f"Running {t}...") for t in dedup_tools]
@@ -311,6 +378,46 @@ async def _fallback_without_groq(
         "sources": sources,
         "groq_configured": False,
     }
+
+
+async def sanitize_messages_for_user(
+    db: Any,
+    current_user: dict[str, Any],
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Redact historical conversation turns referencing employees no longer assigned to the caller (non-destructive)."""
+    role = current_user.get("role")
+    if role not in {"HR", "MANAGER"} or not messages:
+        return [dict(m) for m in messages]
+
+    owner_field = "hr_id" if role == "HR" else "manager_id"
+    all_emps = await db["employees"].find({}).to_list(length=2000)
+    unauthorized_patterns: list[re.Pattern[str]] = []
+    for emp in all_emps:
+        if emp.get(owner_field) == current_user.get("id"):
+            continue
+        tokens: list[str] = [str(emp["_id"])]
+        email = (emp.get("email") or "").strip()
+        if email:
+            tokens.append(email)
+        full_name = (emp.get("full_name") or "").strip()
+        if len(full_name) >= 2:
+            tokens.append(full_name)
+        for tok in tokens:
+            unauthorized_patterns.append(re.compile(rf"(?<!\w){re.escape(tok)}(?!\w)", re.IGNORECASE))
+
+    if not unauthorized_patterns:
+        return [dict(m) for m in messages]
+
+    sanitized: list[dict[str, Any]] = []
+    for msg in messages:
+        copy = dict(msg)
+        content = copy.get("content", "")
+        if content and any(p.search(content) for p in unauthorized_patterns):
+            copy["content"] = "[Redacted: references an employee outside your current assignment scope.]"
+            copy["redacted"] = True
+        sanitized.append(copy)
+    return sanitized
 
 
 async def run_onboarding_assistant(
@@ -342,8 +449,9 @@ async def run_onboarding_assistant(
 
         graph = build_langgraph_agent(llm_with_tools, tools, max_iterations=max_iterations)
 
+        safe_history = await sanitize_messages_for_user(db, current_user, history[-12:])
         lc_messages: list[BaseMessage] = [SystemMessage(content=_role_system_prompt(current_user))]
-        for msg in history[-12:]:
+        for msg in safe_history:
             msg_role = msg.get("role")
             content = msg.get("content", "")
             if msg_role == "user" and content:

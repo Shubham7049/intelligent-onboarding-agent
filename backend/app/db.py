@@ -197,6 +197,8 @@ async def ensure_indexes() -> None:
 
     await db["employees"].create_index([("user_id", ASCENDING)], unique=True)
     await db["employees"].create_index([("email", ASCENDING)], unique=True)
+    await db["employees"].create_index([("hr_id", ASCENDING)])
+    await db["employees"].create_index([("hr_id", ASCENDING), ("onboarding_status", ASCENDING)])
     await db["employees"].create_index([("manager_id", ASCENDING)])
     await db["employees"].create_index([("department", ASCENDING)])
 

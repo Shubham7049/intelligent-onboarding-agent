@@ -39,4 +39,18 @@ export const extractErrorMessage = (err, fallback = 'An unexpected error occurre
   return err?.message || fallback;
 };
 
+export const extractBlobErrorMessage = async (err, fallback = 'Could not download document.') => {
+  const data = err?.response?.data;
+  if (data instanceof Blob) {
+    try {
+      const text = await data.text();
+      const parsed = JSON.parse(text);
+      if (typeof parsed?.detail === 'string') return parsed.detail;
+    } catch {
+      // Fallback to generic message extraction if response body is not JSON
+    }
+  }
+  return extractErrorMessage(err, fallback);
+};
+
 export default apiClient;

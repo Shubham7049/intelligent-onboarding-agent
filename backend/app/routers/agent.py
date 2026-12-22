@@ -9,7 +9,7 @@ from app.config import get_settings
 from app.db import get_db
 from app.deps import get_current_user, parse_object_id
 from app.models import ChatRequest, serialize_doc
-from app.services.agent import run_onboarding_assistant
+from app.services.agent import run_onboarding_assistant, sanitize_messages_for_user
 from app.services.audit import log_audit
 from app.services.rag import get_indexed_chunk_count
 
@@ -45,7 +45,15 @@ async def list_agent_conversations(
         .limit(30)
         .to_list(length=30)
     )
-    return {"conversations": [serialize_doc(c) for c in convos]}
+    safe_convos = []
+    for c in convos:
+        serialized = serialize_doc(c)
+        if serialized and isinstance(serialized.get("messages"), list):
+            serialized["messages"] = await sanitize_messages_for_user(
+                db, current_user, serialized["messages"]
+            )
+        safe_convos.append(serialized)
+    return {"conversations": safe_convos}
 
 
 @router.get("/conversations/{conversation_id}")
@@ -63,7 +71,12 @@ async def get_agent_conversation(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You may only access your own conversations.",
         )
-    return {"conversation": serialize_doc(convo_doc)}
+    serialized = serialize_doc(convo_doc)
+    if serialized and isinstance(serialized.get("messages"), list):
+        serialized["messages"] = await sanitize_messages_for_user(
+            db, current_user, serialized["messages"]
+        )
+    return {"conversation": serialized}
 
 
 @router.delete("/conversations/{conversation_id}")

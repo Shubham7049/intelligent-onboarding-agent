@@ -215,6 +215,82 @@ export default function AdminDashboard() {
               </div>
             </div>
           </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                  <UserCheck className="w-4 h-4 text-indigo-600" />
+                  HR Assignment &amp; Workload
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Per-representative employee ownership and pending document verification queues
+                </p>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <span
+                  className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold border ${
+                    (stats.hr_workload?.unassigned_employees || 0) > 0
+                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                      : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  }`}
+                >
+                  Unassigned Employees: {stats.hr_workload?.unassigned_employees || 0}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('employees')}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors"
+                >
+                  Manage Assignments
+                </button>
+              </div>
+            </div>
+
+            {!stats.hr_workload?.hr_representatives?.length ? (
+              <p className="text-xs text-slate-500 py-4 text-center">
+                No HR representatives found. Create an HR account in the User Accounts tab to assign employees.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="pb-2.5 font-medium">HR Representative</th>
+                      <th className="pb-2.5 font-medium">Status</th>
+                      <th className="pb-2.5 font-medium">Assigned Employees</th>
+                      <th className="pb-2.5 font-medium">Pending Document Verifications</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {stats.hr_workload.hr_representatives.map((hr) => (
+                      <tr key={hr.id}>
+                        <td className="py-3">
+                          <p className="font-semibold text-slate-900">{hr.full_name}</p>
+                          <p className="text-slate-500">{hr.email}</p>
+                        </td>
+                        <td className="py-3">
+                          <StatusBadge value={hr.is_active ? 'active' : 'inactive'} />
+                        </td>
+                        <td className="py-3 font-semibold text-slate-800">
+                          {hr.assigned_employees}
+                        </td>
+                        <td className="py-3">
+                          <span
+                            className={`font-semibold ${
+                              hr.pending_documents > 0 ? 'text-amber-700' : 'text-slate-600'
+                            }`}
+                          >
+                            {hr.pending_documents}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       ) : activeTab === 'employees' ? (
         <EmployeeManagementPanel

@@ -1,22 +1,28 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  CheckCircle2,
-  Download,
   Edit3,
   Eye,
   PlusCircle,
   Search,
+  UserCheck,
   X,
-  XCircle,
 } from 'lucide-react';
-import apiClient, { extractErrorMessage } from '../api/client';
+import apiClient, { extractBlobErrorMessage, extractErrorMessage } from '../api/client';
+import { useAuth } from '../context/AuthContext';
+import ConfirmDialog from './ConfirmDialog';
+import EmployeeDetailPanel from './EmployeeDetailPanel';
 import StatusBadge from './StatusBadge';
 
 export default function EmployeeManagementPanel({ onDataChanged, onError, onFeedback }) {
+  const { user: currentUser } = useAuth();
+  const isAdmin = currentUser?.role === 'ADMIN';
+
   const [employees, setEmployees] = useState([]);
   const [managers, setManagers] = useState([]);
+  const [hrUsers, setHrUsers] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
+  const [hrFilter, setHrFilter] = useState('');
   const [loading, setLoading] = useState(true);
   const [devSetupInfo, setDevSetupInfo] = useState(null);
 
@@ -28,6 +34,7 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
     designation: '',
     joining_date: '2026-12-21',
     location: 'Remote',
+    hr_id: '',
     manager_id: '',
     employment_status: 'onboarding',
     initial_password: '',
@@ -42,28 +49,56 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
     designation: '',
     joining_date: '',
     location: '',
+    hr_id: '',
     manager_id: '',
     employment_status: 'onboarding',
   });
   const [docNotes, setDocNotes] = useState({});
+  const [verifyingDocId, setVerifyingDocId] = useState(null);
+  const [hrAssignModal, setHrAssignModal] = useState(null);
+  const [pendingHrConfirm, setPendingHrConfirm] = useState(null);
+
+  const activeHrUsers = hrUsers.filter((h) => h.is_active);
+
+  const formatHrLabel = useCallback(
+    (hrIdVal, fallbackName = '', fallbackEmail = '') => {
+      if (!hrIdVal) return 'Unassigned';
+      const found = hrUsers.find((h) => h.id === hrIdVal);
+      if (found) return `${found.full_name} (${found.email})`;
+      if (fallbackName && fallbackName !== 'Unassigned') {
+        return fallbackEmail ? `${fallbackName} (${fallbackEmail})` : fallbackName;
+      }
+      return hrIdVal;
+    },
+    [hrUsers]
+  );
 
   const loadDirectory = useCallback(async () => {
     setLoading(true);
     try {
-      const [empRes, mgrRes] = await Promise.all([
-        apiClient.get('/employees', {
-          params: searchQuery.trim() ? { search: searchQuery.trim() } : {},
-        }),
+      const empParams = {};
+      if (searchQuery.trim()) empParams.search = searchQuery.trim();
+      if (isAdmin && hrFilter) empParams.hr_id = hrFilter;
+
+      const requests = [
+        apiClient.get('/employees', { params: empParams }),
         apiClient.get('/employees/managers'),
-      ]);
+      ];
+      if (isAdmin) {
+        requests.push(apiClient.get('/admin/users', { params: { role: 'HR' } }));
+      }
+      const [empRes, mgrRes, hrRes] = await Promise.all(requests);
       setEmployees(empRes.data.employees || []);
       setManagers(mgrRes.data.managers || []);
+      if (hrRes) {
+        setHrUsers(hrRes.data.users || []);
+      }
     } catch (err) {
       onError?.(extractErrorMessage(err, 'Failed to load employees.'));
     } finally {
       setLoading(false);
     }
-  }, [searchQuery, onError]);
+  }, [searchQuery, hrFilter, isAdmin, onError]);
 
   useEffect(() => {
     loadDirectory();
@@ -86,6 +121,9 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
         manager_id: empForm.manager_id || null,
         employment_status: empForm.employment_status,
       };
+      if (isAdmin) {
+        payload.hr_id = empForm.hr_id || null;
+      }
       if (empForm.initial_password.trim()) {
         payload.initial_password = empForm.initial_password.trim();
       }
@@ -107,6 +145,7 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
         designation: '',
         joining_date: '2026-12-21',
         location: 'Remote',
+        hr_id: '',
         manager_id: '',
         employment_status: 'onboarding',
         initial_password: '',
@@ -137,32 +176,93 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
       designation: emp.designation || emp.job_title || '',
       joining_date: emp.joining_date || emp.start_date || '',
       location: emp.location || 'Remote',
+      hr_id: emp.hr_id || '',
       manager_id: emp.manager_id || '',
       employment_status: emp.employment_status || 'onboarding',
     });
   };
 
-  const handleSaveEmployeeEdit = async (e) => {
-    e.preventDefault();
-    if (!editingEmployee) return;
+  const commitEmployeeUpdate = async (empId, payload, successMessage) => {
     onError?.('');
     onFeedback?.('');
     try {
-      await apiClient.put(`/employees/${editingEmployee.id}`, {
-        ...editForm,
-        manager_id: editForm.manager_id || '',
-      });
-      onFeedback?.(`Updated employee "${editForm.full_name}".`);
-      const editedId = editingEmployee.id;
+      await apiClient.put(`/employees/${empId}`, payload);
+      onFeedback?.(successMessage);
       setEditingEmployee(null);
+      setHrAssignModal(null);
       await loadDirectory();
       await onDataChanged?.();
-      if (selectedDetail?.employee?.id === editedId) {
-        await handleInspectEmployee(editedId);
+      if (selectedDetail?.employee?.id === empId) {
+        await handleInspectEmployee(empId);
       }
     } catch (err) {
       onError?.(extractErrorMessage(err, 'Failed to update employee.'));
     }
+  };
+
+  const handleSaveEmployeeEdit = async (e) => {
+    e.preventDefault();
+    if (!editingEmployee) return;
+    const payload = {
+      ...editForm,
+      manager_id: editForm.manager_id || '',
+    };
+    if (!isAdmin) {
+      delete payload.hr_id;
+    } else {
+      payload.hr_id = editForm.hr_id || '';
+      const prevHrId = editingEmployee.hr_id || '';
+      if (payload.hr_id !== prevHrId) {
+        setPendingHrConfirm({
+          employee: editingEmployee,
+          previousHrLabel: formatHrLabel(
+            prevHrId,
+            editingEmployee.hr_name,
+            editingEmployee.hr_email
+          ),
+          newHrId: payload.hr_id,
+          newHrLabel: formatHrLabel(payload.hr_id),
+          payload,
+          successMessage: `Updated "${editForm.full_name}" and HR ownership (${formatHrLabel(payload.hr_id)}).`,
+        });
+        return;
+      }
+    }
+    await commitEmployeeUpdate(
+      editingEmployee.id,
+      payload,
+      `Updated employee "${editForm.full_name}".`
+    );
+  };
+
+  const openAssignHrModal = (emp) => {
+    setHrAssignModal({
+      employee: emp,
+      targetHrId: emp.hr_id || '',
+    });
+  };
+
+  const requestHrAssignmentConfirm = (e) => {
+    e.preventDefault();
+    if (!hrAssignModal) return;
+    const { employee, targetHrId } = hrAssignModal;
+    const prevHrId = employee.hr_id || '';
+    if (targetHrId === prevHrId) {
+      setHrAssignModal(null);
+      return;
+    }
+    const previousHrLabel = formatHrLabel(prevHrId, employee.hr_name, employee.hr_email);
+    const newHrLabel = formatHrLabel(targetHrId);
+    setPendingHrConfirm({
+      employee,
+      previousHrLabel,
+      newHrId: targetHrId,
+      newHrLabel,
+      payload: { hr_id: targetHrId },
+      successMessage: targetHrId
+        ? `Assigned "${employee.full_name}" to ${newHrLabel}.`
+        : `Unassigned "${employee.full_name}" from ${previousHrLabel}.`,
+    });
   };
 
   const handleUpdateTaskStatus = async (taskId, newStatus) => {
@@ -182,18 +282,38 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
   };
 
   const handleVerifyDocument = async (docId, status) => {
+    if (verifyingDocId === docId) return;
     const note = (docNotes[docId] || '').trim();
     if (status === 'rejected' && !note) {
       onError?.('Please enter a rejection reason before rejecting a document.');
       return;
     }
+    setVerifyingDocId(docId);
     onError?.('');
     onFeedback?.('');
     try {
-      await apiClient.put(`/documents/${docId}/verify`, {
+      const { data } = await apiClient.put(`/documents/${docId}/verify`, {
         status,
         reason: note,
         review_notes: note,
+      });
+      const updatedDoc = data?.document;
+      if (updatedDoc) {
+        setSelectedDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                documents: (prev.documents || []).map((d) =>
+                  d.id === docId ? { ...d, ...updatedDoc } : d
+                ),
+              }
+            : prev
+        );
+      }
+      setDocNotes((prev) => {
+        const next = { ...prev };
+        delete next[docId];
+        return next;
       });
       onFeedback?.(`Document ${status}.`);
       await loadDirectory();
@@ -203,10 +323,16 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
       }
     } catch (err) {
       onError?.(extractErrorMessage(err, 'Failed to verify document.'));
+      if (err?.response?.status === 409 && selectedDetail?.employee?.id) {
+        await handleInspectEmployee(selectedDetail.employee.id);
+      }
+    } finally {
+      setVerifyingDocId(null);
     }
   };
 
   const handleDownloadDoc = async (doc) => {
+    onError?.('');
     try {
       const response = await apiClient.get(`/documents/${doc.id}/download`, {
         responseType: 'blob',
@@ -220,7 +346,7 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
       link.remove();
       window.URL.revokeObjectURL(url);
     } catch (err) {
-      onError?.(extractErrorMessage(err, 'Could not download document.'));
+      onError?.(await extractBlobErrorMessage(err, 'Could not download document.'));
     }
   };
 
@@ -324,6 +450,28 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
                 </select>
               </div>
             </div>
+            {isAdmin && (
+              <div>
+                <select
+                  value={empForm.hr_id}
+                  onChange={(e) => setEmpForm({ ...empForm, hr_id: e.target.value })}
+                  aria-label="Assigned HR Representative"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
+                >
+                  <option value="">Assign HR Representative (Optional)</option>
+                  {activeHrUsers.map((hr) => (
+                    <option key={hr.id} value={hr.id}>
+                      {hr.full_name} ({hr.email})
+                    </option>
+                  ))}
+                </select>
+                {activeHrUsers.length === 0 && (
+                  <p className="text-[11px] text-amber-700 mt-1">
+                    No active HR representatives exist yet. Employees created without one remain unassigned.
+                  </p>
+                )}
+              </div>
+            )}
             <select
               value={empForm.manager_id}
               onChange={(e) => setEmpForm({ ...empForm, manager_id: e.target.value })}
@@ -358,22 +506,44 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
             <h2 className="text-sm font-semibold text-slate-900">
               Employee Directory ({employees.length})
             </h2>
-            <div className="relative w-full sm:w-64">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search by name or email..."
-                className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+              {isAdmin && (
+                <select
+                  value={hrFilter}
+                  onChange={(e) => setHrFilter(e.target.value)}
+                  aria-label="Filter employees by HR representative"
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs bg-white"
+                >
+                  <option value="">All Employees</option>
+                  <option value="unassigned">Unassigned Only</option>
+                  {hrUsers.map((hr) => (
+                    <option key={hr.id} value={hr.id}>
+                      HR: {hr.full_name}{hr.is_active ? '' : ' (Inactive)'}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <div className="relative flex-1 sm:w-60">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search by name or email..."
+                  className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
             </div>
           </div>
 
           {loading ? (
             <p className="text-xs text-slate-500 py-6 text-center">Loading employees...</p>
           ) : employees.length === 0 ? (
-            <p className="text-xs text-slate-500 py-6 text-center">No matching employees found.</p>
+            <p className="text-xs text-slate-500 py-6 text-center">
+              {!isAdmin && !searchQuery.trim()
+                ? 'No employees are currently assigned to you.'
+                : 'No matching employees found.'}
+            </p>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -382,6 +552,7 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
                     <th className="pb-2.5 font-medium">Employee</th>
                     <th className="pb-2.5 font-medium">Dept &amp; Designation</th>
                     <th className="pb-2.5 font-medium">Joining &amp; Manager</th>
+                    <th className="pb-2.5 font-medium">Assigned HR</th>
                     <th className="pb-2.5 font-medium">Completion</th>
                     <th className="pb-2.5 font-medium">Status</th>
                     <th className="pb-2.5 font-medium text-right">Actions</th>
@@ -402,6 +573,18 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
                       <td className="py-3">
                         <p className="text-slate-700">{emp.joining_date || emp.start_date}</p>
                         <p className="text-slate-500">{emp.manager_name}</p>
+                      </td>
+                      <td className="py-3">
+                        {emp.hr_id ? (
+                          <div>
+                            <p className="font-medium text-slate-800">{emp.hr_name || 'Assigned'}</p>
+                            {emp.hr_email && <p className="text-[11px] text-slate-400">{emp.hr_email}</p>}
+                          </div>
+                        ) : (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                            Unassigned
+                          </span>
+                        )}
                       </td>
                       <td className="py-3 font-semibold text-indigo-600">
                         {emp.onboarding_progress}% ({emp.task_stats?.completed || 0}/
@@ -425,6 +608,15 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
                         >
                           <Edit3 className="w-3 h-3" /> Edit
                         </button>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => openAssignHrModal(emp)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-200 text-emerald-700 text-[11px] font-medium hover:bg-emerald-50"
+                          >
+                            <UserCheck className="w-3 h-3" /> {emp.hr_id ? 'Reassign HR' : 'Assign HR'}
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -508,6 +700,21 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
                 </option>
               ))}
             </select>
+            {isAdmin && (
+              <select
+                value={editForm.hr_id}
+                onChange={(e) => setEditForm({ ...editForm, hr_id: e.target.value })}
+                aria-label="Edit Assigned HR"
+                className="px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
+              >
+                <option value="">Unassigned HR</option>
+                {activeHrUsers.map((hr) => (
+                  <option key={hr.id} value={hr.id}>
+                    HR: {hr.full_name}
+                  </option>
+                ))}
+              </select>
+            )}
             <select
               value={editForm.employment_status}
               onChange={(e) => setEditForm({ ...editForm, employment_status: e.target.value })}
@@ -530,248 +737,139 @@ export default function EmployeeManagementPanel({ onDataChanged, onError, onFeed
       )}
 
       {selectedDetail && (
-        <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-start justify-between gap-4 pb-4 border-b border-slate-100">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-base font-bold text-slate-900">
-                  {selectedDetail.employee.full_name}
-                </h3>
-                <StatusBadge value={selectedDetail.employee.employment_status} />
-                <StatusBadge value={selectedDetail.employee.account_status} />
+        <EmployeeDetailPanel
+          detail={selectedDetail}
+          isAdmin={isAdmin}
+          onClose={() => setSelectedDetail(null)}
+          onAssignHr={openAssignHrModal}
+          onUpdateTaskStatus={handleUpdateTaskStatus}
+          docNotes={docNotes}
+          onDocNoteChange={(id, val) => setDocNotes((prev) => ({ ...prev, [id]: val }))}
+          onDownloadDoc={handleDownloadDoc}
+          onVerifyDocument={handleVerifyDocument}
+          verifyingDocId={verifyingDocId}
+        />
+      )}
+
+      {isAdmin && hrAssignModal && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="assign-hr-modal-title"
+        >
+          <div className="w-full max-w-md rounded-xl bg-white border border-slate-200 shadow-xl p-5">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                  <UserCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 id="assign-hr-modal-title" className="text-sm font-bold text-slate-900">
+                    {hrAssignModal.employee.hr_id ? 'Reassign HR Representative' : 'Assign HR Representative'}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    {hrAssignModal.employee.full_name} ({hrAssignModal.employee.email})
+                  </p>
+                </div>
               </div>
-              <p className="text-xs text-slate-500 mt-1">
-                {selectedDetail.employee.email} · {selectedDetail.employee.phone || 'No phone'} ·{' '}
-                {selectedDetail.employee.designation || selectedDetail.employee.job_title} (
-                {selectedDetail.employee.department}) · Joined{' '}
-                {selectedDetail.employee.joining_date || selectedDetail.employee.start_date}
-              </p>
-              <p className="text-xs text-slate-600 mt-1">
-                Manager: {selectedDetail.employee.manager_name} · Location:{' '}
-                {selectedDetail.employee.location || 'Remote'} · Completion:{' '}
-                <span className="font-bold text-indigo-600">
-                  {selectedDetail.employee.onboarding_progress}%
-                </span>
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setSelectedDetail(null)}
-              className="p-1 text-slate-400 hover:text-slate-600"
-              aria-label="Close details"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mt-4 text-xs">
-            <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-100 space-y-1">
-              <p className="font-semibold uppercase tracking-wider text-[11px] text-slate-500">
-                Personal &amp; Emergency Details
-              </p>
-              <p className="text-slate-700">
-                Personal Email: {selectedDetail.employee.personal_email || 'Not submitted'} · DOB:{' '}
-                {selectedDetail.employee.date_of_birth || 'Not submitted'}
-              </p>
-              <p className="text-slate-700">
-                Current Address:{' '}
-                {selectedDetail.employee.current_address ||
-                  selectedDetail.employee.address ||
-                  'Not submitted'}
-              </p>
-              <p className="text-slate-700">
-                Permanent Address:{' '}
-                {selectedDetail.employee.permanent_address || 'Not submitted'}
-              </p>
-              <p className="text-slate-700">
-                Emergency Contact:{' '}
-                {selectedDetail.employee.emergency_contact_name
-                  ? `${selectedDetail.employee.emergency_contact_name} (${selectedDetail.employee.emergency_contact_relationship || 'Contact'}) · ${selectedDetail.employee.emergency_contact_phone || ''}`
-                  : selectedDetail.employee.emergency_contact || 'Not submitted'}
-              </p>
+              <button
+                type="button"
+                onClick={() => setHrAssignModal(null)}
+                className="p-1 text-slate-400 hover:text-slate-600"
+                aria-label="Close HR assignment dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
 
-            <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-100 space-y-1">
-              <p className="font-semibold uppercase tracking-wider text-[11px] text-slate-500">
-                Payroll Bank Details (Masked)
-              </p>
-              {selectedDetail.employee.bank_details ? (
-                <>
-                  <p className="font-semibold text-slate-800">
-                    {selectedDetail.employee.bank_details.bank_name} —{' '}
-                    <span className="font-mono">
-                      {selectedDetail.employee.bank_details.account_number_masked}
-                    </span>
-                  </p>
-                  <p className="text-slate-700">
-                    Holder: {selectedDetail.employee.bank_details.account_holder_name} · Type:{' '}
-                    {selectedDetail.employee.bank_details.account_type}
-                  </p>
-                  <p className="text-slate-700">
-                    IFSC:{' '}
-                    <span className="font-mono">
-                      {selectedDetail.employee.bank_details.ifsc_code}
-                    </span>{' '}
-                    · Branch: {selectedDetail.employee.bank_details.branch_name}
-                  </p>
-                </>
-              ) : selectedDetail.employee.bank_name ? (
-                <p className="text-slate-700">
-                  {selectedDetail.employee.bank_name} (XXXX
-                  {selectedDetail.employee.bank_account_last4 || '****'})
+            <form onSubmit={requestHrAssignmentConfirm} className="mt-4 space-y-3 text-xs">
+              <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                <p className="text-[11px] text-slate-500">Current HR Representative</p>
+                <p className="font-semibold text-slate-800 mt-0.5">
+                  {formatHrLabel(
+                    hrAssignModal.employee.hr_id || '',
+                    hrAssignModal.employee.hr_name,
+                    hrAssignModal.employee.hr_email
+                  )}
                 </p>
-              ) : (
-                <p className="text-slate-500">Bank details not submitted yet.</p>
-              )}
-            </div>
-          </div>
-
-          {selectedDetail.policy_acknowledgements &&
-            selectedDetail.policy_acknowledgements.length > 0 && (
-              <div className="mt-4">
-                <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
-                  Policy Acknowledgements ({selectedDetail.policy_acknowledgements.length})
-                </h4>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                  {selectedDetail.policy_acknowledgements.map((pa) => (
-                    <div
-                      key={`${pa.policy_id}-${pa.policy_version}`}
-                      className="p-2.5 rounded-lg bg-slate-50 border border-slate-100 flex items-center justify-between gap-2"
-                    >
-                      <div>
-                        <p className="font-medium text-slate-800">
-                          {pa.title} (v{pa.policy_version})
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          {pa.acknowledged && pa.acknowledged_at
-                            ? `Acknowledged ${new Date(pa.acknowledged_at).toLocaleString()}`
-                            : 'Pending acknowledgement'}
-                        </p>
-                      </div>
-                      <StatusBadge value={pa.acknowledged ? 'approved' : 'pending'} />
-                    </div>
-                  ))}
-                </div>
               </div>
-            )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mt-4">
-            <div>
-              <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
-                Onboarding Checklist ({selectedDetail.tasks.length})
-              </h4>
-              <div className="space-y-2">
-                {selectedDetail.tasks.map((t) => (
-                  <div
-                    key={t.id}
-                    className="p-3 rounded-lg bg-slate-50 border border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs"
-                  >
-                    <div>
-                      <p className="font-semibold text-slate-800">{t.title}</p>
-                      <p className="text-[11px] text-slate-500">
-                        Due {t.due_date}
-                        {t.created_at
-                          ? ` · Created ${new Date(t.created_at).toLocaleDateString()}`
-                          : ''}
-                      </p>
-                      {t.submission_notes && (
-                        <p className="text-[11px] text-slate-600 mt-0.5">
-                          Note: {t.submission_notes}
-                        </p>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <StatusBadge value={t.status} />
-                      <select
-                        value={t.status}
-                        onChange={(e) => handleUpdateTaskStatus(t.id, e.target.value)}
-                        className="px-2 py-1 rounded border border-slate-300 text-[11px] bg-white"
-                        aria-label={`Status for ${t.title}`}
-                      >
-                        <option value="pending">Pending</option>
-                        <option value="in_progress">In Progress</option>
-                        <option value="submitted">Submitted</option>
-                        <option value="completed">Completed</option>
-                        <option value="rejected">Rejected</option>
-                      </select>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
-                Submitted Documents ({selectedDetail.documents.length})
-              </h4>
-              {selectedDetail.documents.length === 0 ? (
-                <p className="text-xs text-slate-500">No documents uploaded yet.</p>
-              ) : (
-                <div className="space-y-2">
-                  {selectedDetail.documents.map((d) => (
-                    <div
-                      key={d.id}
-                      className="p-3 rounded-lg bg-slate-50 border border-slate-100 space-y-2 text-xs"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <p className="font-semibold text-slate-800">{d.title}</p>
-                          <p className="text-[11px] text-slate-500">
-                            {d.doc_type} · {d.file_name}
-                          </p>
-                        </div>
-                        <StatusBadge value={d.status} />
-                      </div>
-                      {(d.submission_notes || d.rejection_reason || d.review_notes) && (
-                        <div className="space-y-0.5 text-[11px]">
-                          {d.submission_notes && (
-                            <p className="text-indigo-700">Employee Note: {d.submission_notes}</p>
-                          )}
-                          {(d.rejection_reason || d.review_notes) && (
-                            <p className="text-slate-600">
-                              Review Notes: {d.rejection_reason || d.review_notes}
-                            </p>
-                          )}
-                        </div>
-                      )}
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleDownloadDoc(d)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white text-[11px] font-medium hover:bg-slate-50"
-                        >
-                          <Download className="w-3 h-3" /> Download
-                        </button>
-                        <input
-                          type="text"
-                          placeholder="Reason / note"
-                          value={docNotes[d.id] || ''}
-                          onChange={(e) => setDocNotes({ ...docNotes, [d.id]: e.target.value })}
-                          className="px-2 py-1 rounded border border-slate-300 bg-white text-[11px] w-36"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleVerifyDocument(d.id, 'approved')}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium"
-                        >
-                          <CheckCircle2 className="w-3 h-3" /> Approve
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleVerifyDocument(d.id, 'rejected')}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-medium"
-                        >
-                          <XCircle className="w-3 h-3" /> Reject
-                        </button>
-                      </div>
-                    </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">
+                  New HR Assignment
+                </label>
+                <select
+                  value={hrAssignModal.targetHrId}
+                  onChange={(e) =>
+                    setHrAssignModal({ ...hrAssignModal, targetHrId: e.target.value })
+                  }
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
+                >
+                  <option value="">Unassigned (No HR Owner)</option>
+                  {activeHrUsers.map((hr) => (
+                    <option key={hr.id} value={hr.id}>
+                      {hr.full_name} ({hr.email})
+                    </option>
                   ))}
-                </div>
-              )}
-            </div>
+                </select>
+                {activeHrUsers.length === 0 && (
+                  <p className="text-[11px] text-amber-700 mt-1">
+                    No active HR representatives exist. Create or activate an HR user in User Accounts.
+                  </p>
+                )}
+              </div>
+
+              <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setHrAssignModal(null)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={hrAssignModal.targetHrId === (hrAssignModal.employee.hr_id || '')}
+                  className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold"
+                >
+                  Continue
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(pendingHrConfirm)}
+        title={
+          !pendingHrConfirm?.newHrId
+            ? 'Confirm HR Unassignment'
+            : pendingHrConfirm?.employee?.hr_id
+              ? 'Confirm HR Reassignment'
+              : 'Confirm HR Assignment'
+        }
+        message={
+          pendingHrConfirm
+            ? `Change HR owner for ${pendingHrConfirm.employee.full_name} from "${pendingHrConfirm.previousHrLabel}" to "${pendingHrConfirm.newHrLabel}"? Access, notifications, and dashboard analytics will update immediately.`
+            : ''
+        }
+        confirmLabel={pendingHrConfirm?.newHrId ? 'Confirm Assignment' : 'Unassign HR'}
+        tone={pendingHrConfirm?.newHrId ? 'primary' : 'danger'}
+        onCancel={() => setPendingHrConfirm(null)}
+        onConfirm={async () => {
+          const item = pendingHrConfirm;
+          setPendingHrConfirm(null);
+          if (item) {
+            await commitEmployeeUpdate(
+              item.employee.id,
+              item.payload,
+              item.successMessage
+            );
+          }
+        }}
+      />
     </div>
   );
 }

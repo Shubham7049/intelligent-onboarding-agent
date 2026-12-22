@@ -138,6 +138,11 @@ async def _manager_map(db: Any) -> dict[str, str]:
     return {str(m["_id"]): m.get("full_name", "Unknown") for m in mgrs}
 
 
+async def _hr_map(db: Any) -> dict[str, str]:
+    hrs = await db["users"].find({"role": "HR"}).to_list(length=300)
+    return {str(h["_id"]): h.get("full_name", "Unknown") for h in hrs}
+
+
 async def query_employee_details(
     db: Any,
     current_user: dict[str, Any],
@@ -146,13 +151,8 @@ async def query_employee_details(
     search: str | None = None,
 ) -> dict[str, Any]:
     role = current_user.get("role")
-    if role == "ADMIN":
-        return {
-            "authorized": False,
-            "error": "Access denied: administrators do not have access to private employee profiles. Use get_employee_statistics instead.",
-        }
-
     mgr_names = await _manager_map(db)
+    hr_names = await _hr_map(db)
 
     if role == "EMPLOYEE":
         own_emp = await _get_authenticated_employee(db, current_user)
@@ -203,12 +203,14 @@ async def query_employee_details(
             },
         }
 
-    if role not in {"HR", "MANAGER"}:
+    if role not in {"ADMIN", "HR", "MANAGER"}:
         return {"authorized": False, "error": "Access denied."}
 
     base_query: dict[str, Any] = {}
     if role == "MANAGER":
         base_query["manager_id"] = current_user["id"]
+    elif role == "HR":
+        base_query["hr_id"] = current_user["id"]
 
     if employee_id and employee_id.strip():
         oid = _safe_oid(employee_id)
@@ -218,6 +220,11 @@ async def query_employee_details(
         if not emp:
             return {"authorized": True, "error": "Employee record not found."}
         if role == "MANAGER" and emp.get("manager_id") != current_user["id"]:
+            return {
+                "authorized": False,
+                "error": "Access denied: this employee is not assigned to you.",
+            }
+        if role == "HR" and emp.get("hr_id") != current_user["id"]:
             return {
                 "authorized": False,
                 "error": "Access denied: this employee is not assigned to you.",
@@ -250,6 +257,14 @@ async def query_employee_details(
                 "location": e.get("location", "Remote"),
                 "employment_status": e.get("employment_status", "onboarding"),
                 "manager_name": mgr_names.get(e.get("manager_id") or "", "Unassigned"),
+                **(
+                    {
+                        "hr_id": e.get("hr_id"),
+                        "hr_name": hr_names.get(e.get("hr_id") or "", "Unassigned"),
+                    }
+                    if role in {"ADMIN", "HR"}
+                    else {}
+                ),
                 "onboarding_status": e.get("onboarding_status", "not_started"),
                 "onboarding_progress": e.get("onboarding_progress", 0),
                 **(
@@ -333,7 +348,29 @@ async def query_onboarding_status(
         }
 
     if role == "ADMIN":
-        employees = await db["employees"].find({}).to_list(length=1000)
+        employees = await db["employees"].find({}).sort("full_name", 1).to_list(length=1000)
+        hr_names = await _hr_map(db)
+        if employee_id and employee_id.strip():
+            oid = _safe_oid(employee_id)
+            if not oid:
+                return {"authorized": True, "error": "Invalid employee ID format."}
+            emp = await db["employees"].find_one({"_id": oid})
+            if not emp:
+                return {"authorized": True, "error": "Employee record not found."}
+            eid = str(emp["_id"])
+            tasks = await db["onboarding_tasks"].find({"employee_id": eid}).to_list(length=200)
+            return {
+                "authorized": True,
+                "scope": "organization_employee_progress",
+                "employee_id": eid,
+                "employee_name": emp.get("full_name"),
+                "department": emp.get("department"),
+                "hr_name": hr_names.get(emp.get("hr_id") or "", "Unassigned"),
+                "onboarding_status": emp.get("onboarding_status", "not_started"),
+                "onboarding_progress": emp.get("onboarding_progress", 0),
+                "completed_tasks": sum(1 for t in tasks if t.get("status") == "completed"),
+                "total_tasks": len(tasks),
+            }
         total = len(employees)
         avg_progress = round(sum(e.get("onboarding_progress", 0) for e in employees) / total) if total else 0
         return {
@@ -344,6 +381,17 @@ async def query_onboarding_status(
             "in_progress": sum(1 for e in employees if e.get("onboarding_status") == "in_progress"),
             "completed": sum(1 for e in employees if e.get("onboarding_status") == "completed"),
             "average_progress": avg_progress,
+            "employees": [
+                {
+                    "id": str(e["_id"]),
+                    "full_name": e.get("full_name"),
+                    "department": e.get("department"),
+                    "hr_name": hr_names.get(e.get("hr_id") or "", "Unassigned"),
+                    "onboarding_status": e.get("onboarding_status", "not_started"),
+                    "onboarding_progress": e.get("onboarding_progress", 0),
+                }
+                for e in employees[:25]
+            ],
         }
 
     if role not in {"HR", "MANAGER"}:
@@ -357,6 +405,11 @@ async def query_onboarding_status(
         if not emp:
             return {"authorized": True, "error": "Employee record not found."}
         if role == "MANAGER" and emp.get("manager_id") != current_user["id"]:
+            return {
+                "authorized": False,
+                "error": "Access denied: this employee is not assigned to you.",
+            }
+        if role == "HR" and emp.get("hr_id") != current_user["id"]:
             return {
                 "authorized": False,
                 "error": "Access denied: this employee is not assigned to you.",
@@ -375,7 +428,11 @@ async def query_onboarding_status(
             "total_tasks": len(tasks),
         }
 
-    query = {"manager_id": current_user["id"]} if role == "MANAGER" else {}
+    query = (
+        {"manager_id": current_user["id"]}
+        if role == "MANAGER"
+        else ({"hr_id": current_user["id"]} if role == "HR" else {})
+    )
     employees = await db["employees"].find(query).to_list(length=500)
     total = len(employees)
     avg_progress = round(sum(e.get("onboarding_progress", 0) for e in employees) / total) if total else 0
@@ -441,9 +498,18 @@ async def query_pending_tasks(
                     "authorized": False,
                     "error": "Access denied: this employee is not assigned to you.",
                 }
+            if role == "HR" and emp.get("hr_id") != current_user["id"]:
+                return {
+                    "authorized": False,
+                    "error": "Access denied: this employee is not assigned to you.",
+                }
             target_emps = [emp]
         else:
-            q = {"manager_id": current_user["id"]} if role == "MANAGER" else {}
+            q = (
+                {"manager_id": current_user["id"]}
+                if role == "MANAGER"
+                else ({"hr_id": current_user["id"]} if role == "HR" else {})
+            )
             target_emps = await db["employees"].find(q).to_list(length=500)
     else:
         return {"authorized": False, "error": "Access denied."}
@@ -588,9 +654,18 @@ async def query_document_status(
                 "authorized": False,
                 "error": "Access denied: this employee is not assigned to you.",
             }
+        if role == "HR" and emp.get("hr_id") != current_user["id"]:
+            return {
+                "authorized": False,
+                "error": "Access denied: this employee is not assigned to you.",
+            }
         target_emps = [emp]
     else:
-        q = {"manager_id": current_user["id"]} if role == "MANAGER" else {}
+        q = (
+            {"manager_id": current_user["id"]}
+            if role == "MANAGER"
+            else ({"hr_id": current_user["id"]} if role == "HR" else {})
+        )
         target_emps = await db["employees"].find(q).to_list(length=500)
 
     emp_map = {str(e["_id"]): e for e in target_emps}
@@ -663,8 +738,10 @@ async def query_team_onboarding_status(
     query: dict[str, Any] = {}
     if role == "MANAGER":
         query["manager_id"] = current_user["id"]
-    elif department and department.strip():
-        query["department"] = department.strip()
+    elif role == "HR":
+        query["hr_id"] = current_user["id"]
+        if department and department.strip():
+            query["department"] = department.strip()
 
     employees = await db["employees"].find(query).sort("joining_date", 1).to_list(length=500)
     emp_ids = [str(e["_id"]) for e in employees]
@@ -743,6 +820,9 @@ async def query_employee_statistics(
 
     if role == "ADMIN":
         users = await db["users"].find({}).to_list(length=1000)
+        employees = await db["employees"].find({}).to_list(length=1000)
+        pending_docs = await db["documents"].find({"status": "pending"}).to_list(length=5000)
+
         by_role = {"ADMIN": 0, "HR": 0, "MANAGER": 0, "EMPLOYEE": 0}
         active_users = 0
         for u in users:
@@ -750,6 +830,37 @@ async def query_employee_statistics(
             by_role[r] = by_role.get(r, 0) + 1
             if u.get("is_active", False):
                 active_users += 1
+
+        emp_hr_map = {str(e["_id"]): (e.get("hr_id") or "").strip() for e in employees}
+        assigned_counts: dict[str, int] = {}
+        unassigned_employees = 0
+        for e in employees:
+            hid = (e.get("hr_id") or "").strip()
+            if hid:
+                assigned_counts[hid] = assigned_counts.get(hid, 0) + 1
+            else:
+                unassigned_employees += 1
+
+        pending_by_hr: dict[str, int] = {}
+        for d in pending_docs:
+            hid = emp_hr_map.get(d.get("employee_id") or "", "")
+            if hid:
+                pending_by_hr[hid] = pending_by_hr.get(hid, 0) + 1
+
+        total_emps = len(employees)
+        avg_prog = round(sum(e.get("onboarding_progress", 0) for e in employees) / total_emps) if total_emps else 0
+        hr_reps = [
+            {
+                "id": str(u["_id"]),
+                "full_name": u.get("full_name", ""),
+                "email": u.get("email", ""),
+                "is_active": bool(u.get("is_active", False)),
+                "assigned_employees": assigned_counts.get(str(u["_id"]), 0),
+                "pending_documents": pending_by_hr.get(str(u["_id"]), 0),
+            }
+            for u in sorted([u for u in users if u.get("role") == "HR"], key=lambda x: (x.get("full_name") or "").lower())
+        ]
+
         return {
             "authorized": True,
             "scope": "system_statistics",
@@ -759,8 +870,19 @@ async def query_employee_statistics(
                 "inactive": len(users) - active_users,
                 "by_role": by_role,
             },
+            "onboarding_summary": {
+                "total_employees": total_emps,
+                "average_progress": avg_prog,
+                "not_started": sum(1 for e in employees if e.get("onboarding_status") == "not_started"),
+                "in_progress": sum(1 for e in employees if e.get("onboarding_status") == "in_progress"),
+                "completed": sum(1 for e in employees if e.get("onboarding_status") == "completed"),
+            },
+            "hr_workload": {
+                "unassigned_employees": unassigned_employees,
+                "hr_representatives": hr_reps,
+            },
             "collections": {
-                "employees": await db["employees"].count_documents({}),
+                "employees": total_emps,
                 "onboarding_tasks": await db["onboarding_tasks"].count_documents({}),
                 "documents": await db["documents"].count_documents({}),
                 "policies": await db["policies"].count_documents({}),
@@ -783,9 +905,18 @@ async def query_employee_statistics(
         }
 
     if role == "HR":
-        employees = await db["employees"].find({}).to_list(length=1000)
-        tasks = await db["onboarding_tasks"].find({}).to_list(length=5000)
-        docs = await db["documents"].find({}).to_list(length=5000)
+        employees = await db["employees"].find({"hr_id": current_user["id"]}).to_list(length=1000)
+        emp_ids = [str(e["_id"]) for e in employees]
+        tasks = (
+            await db["onboarding_tasks"].find({"employee_id": {"$in": emp_ids}}).to_list(length=5000)
+            if emp_ids
+            else []
+        )
+        docs = (
+            await db["documents"].find({"employee_id": {"$in": emp_ids}}).to_list(length=5000)
+            if emp_ids
+            else []
+        )
         today = _today_iso()
         total_emps = len(employees)
         avg_prog = round(sum(e.get("onboarding_progress", 0) for e in employees) / total_emps) if total_emps else 0
@@ -795,7 +926,7 @@ async def query_employee_statistics(
 
         payload: dict[str, Any] = {
             "authorized": True,
-            "scope": "hr_onboarding_statistics",
+            "scope": "hr_assigned_onboarding_statistics",
             "total_employees": total_emps,
             "average_progress": avg_prog,
             "employee_onboarding_status": {
@@ -869,9 +1000,9 @@ async def query_company_policies(
         }
 
     hits = search_policies(query, top_k=5, min_score=0.18)
-    # Enforce published-only access even if vector store has stale entries
+    # Enforce published-only access even if vector store has stale or unlinked entries
     filtered_hits = [
-        h for h in hits if not h.get("policy_id") or h["policy_id"] in published_ids
+        h for h in hits if h.get("policy_id") in published_ids
     ][:3]
 
     if not filtered_hits:
@@ -978,6 +1109,11 @@ async def query_policy_acknowledgements(
         target_emp = await db["employees"].find_one({"_id": oid})
         if not target_emp:
             return {"authorized": True, "error": "Employee record not found."}
+        if target_emp.get("hr_id") != current_user["id"]:
+            return {
+                "authorized": False,
+                "error": "Access denied: this employee is not assigned to you.",
+            }
     else:
         return {"authorized": False, "error": "Access denied."}
 
@@ -1054,7 +1190,11 @@ async def query_manager_assigned_tasks(
             "error": "Access denied: team task tracking is restricted to Managers and HR.",
         }
 
-    emp_query: dict[str, Any] = {"manager_id": current_user["id"]} if role == "MANAGER" else {}
+    emp_query: dict[str, Any] = (
+        {"manager_id": current_user["id"]}
+        if role == "MANAGER"
+        else ({"hr_id": current_user["id"]} if role == "HR" else {})
+    )
     assigned_emps = await db["employees"].find(emp_query).sort("full_name", 1).to_list(length=500)
 
     if employee_name and employee_name.strip():
@@ -1141,13 +1281,13 @@ def build_authorized_tools(db: Any, current_user: dict[str, Any]) -> list[Any]:
 
     @tool("get_employee_details", args_schema=EmployeeDetailsInput)
     async def get_employee_details(employee_id: str | None = None, search: str | None = None) -> str:
-        """Retrieve authorized employee profile details (name, email, department, designation, joining date, manager, and status). Employees only receive their own profile; Managers only receive assigned team members."""
+        """Retrieve authorized employee profile details (name, email, department, designation, joining date, manager, HR owner, and progress). Admin can search across the organization; HR only sees assigned employees; Managers only see direct reports; Employees only see themselves."""
         res = await query_employee_details(db, current_user, employee_id=employee_id, search=search)
         return json.dumps(res, ensure_ascii=False)
 
     @tool("get_onboarding_status", args_schema=OnboardingStatusInput)
     async def get_onboarding_status(employee_id: str | None = None) -> str:
-        """Get onboarding progress percentage, completion status, and task/document summary for the authenticated employee, a manager's assigned team, or HR."""
+        """Get onboarding progress percentage, completion status, and task/document summary scoped to the caller's role (Admin org-wide, HR assigned employees only, Manager direct reports only, Employee self only)."""
         res = await query_onboarding_status(db, current_user, employee_id=employee_id)
         return json.dumps(res, ensure_ascii=False)
 

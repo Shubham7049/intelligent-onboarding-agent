@@ -65,6 +65,7 @@ class CreateEmployeeRequest(BaseModel):
     joining_date: str | None = Field(default=None, min_length=4, max_length=32)
     start_date: str | None = Field(default=None, min_length=4, max_length=32)
     location: str = Field(default="Remote", max_length=100)
+    hr_id: str | None = Field(default=None, max_length=64)
     manager_id: str | None = None
     employment_status: str = Field(default="onboarding", max_length=40)
     initial_password: str | None = Field(default=None, min_length=8, max_length=128)
@@ -79,6 +80,7 @@ class UpdateEmployeeRequest(BaseModel):
     location: str | None = Field(default=None, max_length=100)
     joining_date: str | None = Field(default=None, min_length=4, max_length=32)
     start_date: str | None = Field(default=None, min_length=4, max_length=32)
+    hr_id: str | None = Field(default=None, max_length=64)
     manager_id: str | None = None
     employment_status: str | None = Field(default=None, max_length=40)
     onboarding_status: str | None = Field(default=None, pattern="^(not_started|in_progress|completed)$")

@@ -5,14 +5,12 @@ import {
   Bot,
   CheckCircle2,
   ClipboardList,
-  Download,
   FileCheck2,
   Trash2,
   Upload,
   Users,
-  XCircle,
 } from 'lucide-react';
-import apiClient, { extractErrorMessage } from '../api/client';
+import apiClient, { extractBlobErrorMessage, extractErrorMessage } from '../api/client';
 import AIAssistantPanel from '../components/AIAssistantPanel';
 import ConfirmDialog from '../components/ConfirmDialog';
 import EmployeeManagementPanel from '../components/EmployeeManagementPanel';
@@ -20,6 +18,9 @@ import Layout from '../components/Layout';
 import LoadingState from '../components/LoadingState';
 import StatCard from '../components/StatCard';
 import StatusBadge from '../components/StatusBadge';
+import SubmittedDocumentCard, {
+  applyDocumentVerificationUpdate,
+} from '../components/SubmittedDocumentCard';
 
 const NAV_ITEMS = [
   { id: 'analytics', label: 'Onboarding Analytics', icon: BarChart3 },
@@ -37,7 +38,7 @@ export default function HRDashboard() {
   const [tasks, setTasks] = useState([]);
   const [documents, setDocuments] = useState([]);
   const [taskStatusFilter, setTaskStatusFilter] = useState('incomplete');
-  const [docStatusFilter, setDocStatusFilter] = useState('');
+  const [docStatusFilter, setDocStatusFilter] = useState('pending');
   const [policies, setPolicies] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -65,6 +66,7 @@ export default function HRDashboard() {
   const [pdfFile, setPdfFile] = useState(null);
   const [uploadingPdf, setUploadingPdf] = useState(false);
   const [reviewNotes, setReviewNotes] = useState({});
+  const [verifyingDocId, setVerifyingDocId] = useState(null);
   const [confirmAction, setConfirmAction] = useState(null);
 
   const loadAll = useCallback(async () => {
@@ -84,15 +86,17 @@ export default function HRDashboard() {
       setTasks(taskRes.data.tasks || []);
       setDocuments(docRes.data.documents || []);
       setPolicies(polRes.data.policies || []);
-      if (empList.length > 0 && !taskForm.employee_id) {
-        setTaskForm((prev) => ({ ...prev, employee_id: empList[0].id }));
-      }
+      setTaskForm((prev) => {
+        if (empList.length === 0) return { ...prev, employee_id: '' };
+        const stillExists = empList.some((e) => e.id === prev.employee_id);
+        return stillExists ? prev : { ...prev, employee_id: empList[0].id };
+      });
     } catch (err) {
       setError(extractErrorMessage(err, 'Failed to load HR dashboard data.'));
     } finally {
       setLoading(false);
     }
-  }, [docStatusFilter, taskForm.employee_id]);
+  }, [docStatusFilter]);
 
   useEffect(() => {
     loadAll();
@@ -125,27 +129,44 @@ export default function HRDashboard() {
   };
 
   const handleVerifyDoc = async (docId, status) => {
+    if (verifyingDocId === docId) return;
     const note = (reviewNotes[docId] || '').trim();
     if (status === 'rejected' && !note) {
       setError('Please enter a rejection reason before rejecting a document.');
       return;
     }
+    setVerifyingDocId(docId);
     setError('');
     setFeedback('');
     try {
-      await apiClient.put(`/documents/${docId}/verify`, {
+      const { data } = await apiClient.put(`/documents/${docId}/verify`, {
         status,
         reason: note,
         review_notes: note,
+      });
+      const updatedDoc = data?.document;
+      if (updatedDoc) {
+        setDocuments((prev) => applyDocumentVerificationUpdate(prev, updatedDoc, docStatusFilter));
+      }
+      setReviewNotes((prev) => {
+        const next = { ...prev };
+        delete next[docId];
+        return next;
       });
       setFeedback(`Document ${status}. Employee checklist and progress updated.`);
       await loadAll();
     } catch (err) {
       setError(extractErrorMessage(err, 'Failed to verify document.'));
+      if (err?.response?.status === 409) {
+        await loadAll();
+      }
+    } finally {
+      setVerifyingDocId(null);
     }
   };
 
   const handleDownloadDoc = async (doc) => {
+    setError('');
     try {
       const response = await apiClient.get(`/documents/${doc.id}/download`, {
         responseType: 'blob',
@@ -159,7 +180,7 @@ export default function HRDashboard() {
       link.remove();
       window.URL.revokeObjectURL(url);
     } catch (err) {
-      setError(extractErrorMessage(err, 'Could not download document.'));
+      setError(await extractBlobErrorMessage(err, 'Could not download document.'));
     }
   };
 
@@ -239,7 +260,7 @@ export default function HRDashboard() {
   return (
     <Layout
       title="HR Onboarding Operations"
-      subtitle="Manage hires, auto-generated onboarding checklists, document verification, and policies"
+      subtitle="Manage your assigned hires, onboarding checklists, document verifications, and policies"
       navItems={NAV_ITEMS}
       activeTab={activeTab}
       onTabChange={setActiveTab}
@@ -260,11 +281,31 @@ export default function HRDashboard() {
         <LoadingState message="Loading HR workspace..." />
       ) : activeTab === 'analytics' && analytics ? (
         <div className="space-y-6">
+          {analytics.summary.total_employees === 0 && (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 px-5 py-4 text-xs text-indigo-900 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="font-semibold text-sm text-indigo-950">
+                  No Employees Assigned Yet
+                </p>
+                <p className="text-indigo-800 mt-0.5">
+                  Your HR workspace only shows employees assigned to you. Create a new employee or ask an Administrator to assign employees to your queue.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('employees')}
+                className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs"
+              >
+                Add Assigned Employee
+              </button>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <StatCard
-              title="Total Employees"
+              title="Assigned Employees"
               value={analytics.summary.total_employees}
-              subtitle={`${(analytics.employee_status.not_started || 0) + (analytics.employee_status.in_progress || 0)} currently onboarding`}
+              subtitle={`${analytics.employee_status.in_progress || 0} in progress · ${analytics.employee_status.completed || 0} completed · ${analytics.employee_status.not_started || 0} pending`}
               icon={Users}
               accent="indigo"
             />
@@ -283,9 +324,9 @@ export default function HRDashboard() {
               accent="amber"
             />
             <StatCard
-              title="Published Policies"
-              value={analytics.summary.total_policies}
-              subtitle="RAG knowledge base"
+              title="New Joiners"
+              value={analytics.summary.new_joiners_count || 0}
+              subtitle={`${analytics.summary.total_policies} published policies`}
               icon={BookOpen}
               accent="slate"
             />
@@ -297,7 +338,9 @@ export default function HRDashboard() {
                 Department Onboarding Progress
               </h2>
               {analytics.departments.length === 0 ? (
-                <p className="text-xs text-slate-500">No employees onboarded yet.</p>
+                <p className="text-xs text-slate-500">
+                  No assigned employees in any department yet.
+                </p>
               ) : (
                 <div className="space-y-3.5">
                   {analytics.departments.map((d) => (
@@ -467,15 +510,24 @@ export default function HRDashboard() {
               </select>
             </div>
             <div className="space-y-3">
-              {tasks
-                .filter((t) =>
+              {(() => {
+                const visibleTasks = tasks.filter((t) =>
                   taskStatusFilter === 'incomplete'
                     ? t.status !== 'completed'
                     : taskStatusFilter
                       ? t.status === taskStatusFilter
                       : true
-                )
-                .map((t) => (
+                );
+                if (visibleTasks.length === 0) {
+                  return (
+                    <p className="text-xs text-slate-500 py-4">
+                      {employees.length === 0
+                        ? 'No employees are currently assigned to you.'
+                        : 'No onboarding tasks match the selected filter.'}
+                    </p>
+                  );
+                }
+                return visibleTasks.map((t) => (
                   <div
                     key={t.id}
                     className="p-3.5 rounded-lg border border-slate-200 flex flex-wrap items-center justify-between gap-3"
@@ -508,7 +560,8 @@ export default function HRDashboard() {
                       </select>
                     </div>
                   </div>
-                ))}
+                ));
+              })()}
             </div>
           </div>
         </div>
@@ -521,82 +574,42 @@ export default function HRDashboard() {
             <select
               value={docStatusFilter}
               onChange={(e) => setDocStatusFilter(e.target.value)}
+              aria-label="Filter submitted documents by status"
               className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs bg-white"
             >
-              <option value="">All Statuses</option>
               <option value="pending">Pending</option>
               <option value="approved">Approved</option>
               <option value="rejected">Rejected</option>
+              <option value="reupload_requested">Re-upload Requested</option>
+              <option value="">All Documents</option>
             </select>
           </div>
           {documents.length === 0 ? (
-            <p className="text-xs text-slate-500">No documents match the selected filter.</p>
+            <p className="text-xs text-slate-500">
+              {employees.length === 0
+                ? 'No documents yet because no employees are currently assigned to you.'
+                : 'No submitted documents match the selected filter for your assigned employees.'}
+            </p>
           ) : (
             <div className="space-y-4">
               {documents.map((doc) => (
-                <div
+                <SubmittedDocumentCard
                   key={doc.id}
-                  className="p-4 rounded-xl border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-                >
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <p className="text-sm font-semibold text-slate-900">{doc.title}</p>
-                      <StatusBadge value={doc.status} />
-                    </div>
-                    <p className="text-xs text-slate-500 mt-1">
-                      {doc.employee_name} ({doc.employee_department}) · Type: {doc.doc_type} · File:{' '}
-                      {doc.file_name}
-                    </p>
-                    {doc.submission_notes && (
-                      <p className="text-xs text-indigo-700 mt-1">
-                        Employee Submission Note: {doc.submission_notes}
-                      </p>
-                    )}
-                    {(doc.rejection_reason || doc.review_notes) && (
-                      <p className="text-xs text-slate-600 mt-1">
-                        HR Review Notes: {doc.rejection_reason || doc.review_notes}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleDownloadDoc(doc)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                    >
-                      <Download className="w-3.5 h-3.5" /> Download
-                    </button>
-                    <input
-                      type="text"
-                      placeholder="Notes / rejection reason"
-                      value={reviewNotes[doc.id] || ''}
-                      onChange={(e) => setReviewNotes({ ...reviewNotes, [doc.id]: e.target.value })}
-                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs w-48"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleVerifyDoc(doc.id, 'approved')}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Approve
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const note = (reviewNotes[doc.id] || '').trim();
-                        if (!note) {
-                          setError('Please enter a rejection reason before rejecting a document.');
-                          return;
-                        }
-                        setConfirmAction({ type: 'reject_doc', doc });
-                      }}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium"
-                    >
-                      <XCircle className="w-3.5 h-3.5" /> Reject
-                    </button>
-                  </div>
-                </div>
+                  doc={doc}
+                  noteValue={reviewNotes[doc.id] || ''}
+                  onNoteChange={(id, val) => setReviewNotes((prev) => ({ ...prev, [id]: val }))}
+                  onDownload={handleDownloadDoc}
+                  onApprove={(id) => handleVerifyDoc(id, 'approved')}
+                  onReject={(targetDoc) => {
+                    const note = (reviewNotes[targetDoc.id] || '').trim();
+                    if (!note) {
+                      setError('Please enter a rejection reason before rejecting a document.');
+                      return;
+                    }
+                    setConfirmAction({ type: 'reject_doc', doc: targetDoc });
+                  }}
+                  isVerifying={verifyingDocId === doc.id}
+                />
               ))}
             </div>
           )}

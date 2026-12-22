@@ -24,12 +24,15 @@ from app.security import hash_password
 from app.routers.employees import _apply_employee_update
 from app.services.audit import create_notification, log_audit, recalculate_employee_progress
 from app.services.onboarding import (
+    assert_hr_or_admin_employee_access,
     create_custom_onboarding_task,
     create_employee_with_account,
+    doc_status_query_filter,
     enrich_task_metadata,
+    normalize_doc_status,
+    perform_document_verification,
     redact_employee_for_role,
     resolve_safe_stored_path,
-    sync_task_on_document_verification,
 )
 from app.services.rag import delete_policy_from_index, index_policy_document
 
@@ -53,14 +56,30 @@ async def list_managers() -> dict[str, Any]:
 
 
 @router.get("/employees")
-async def list_employees() -> dict[str, Any]:
+async def list_employees(
+    current_user: dict[str, Any] = Depends(require_roles("HR")),
+) -> dict[str, Any]:
     db = get_db()
-    employees = await db["employees"].find({}).sort("created_at", -1).to_list(length=500)
+    employees = (
+        await db["employees"]
+        .find({"hr_id": current_user["id"]})
+        .sort("created_at", -1)
+        .to_list(length=500)
+    )
     managers = await db["users"].find({"role": "MANAGER"}).to_list(length=200)
     manager_map = {str(m["_id"]): m["full_name"] for m in managers}
 
-    tasks = await db["onboarding_tasks"].find({}).to_list(length=2000)
-    docs = await db["documents"].find({}).to_list(length=2000)
+    emp_ids = [str(e["_id"]) for e in employees]
+    tasks = (
+        await db["onboarding_tasks"].find({"employee_id": {"$in": emp_ids}}).to_list(length=2000)
+        if emp_ids
+        else []
+    )
+    docs = (
+        await db["documents"].find({"employee_id": {"$in": emp_ids}}).to_list(length=2000)
+        if emp_ids
+        else []
+    )
 
     results = []
     for emp in employees:
@@ -106,6 +125,7 @@ async def create_employee(
         designation=designation,
         joining_date=joining_date,
         location=payload.location,
+        hr_id=payload.hr_id,
         manager_id=payload.manager_id,
         employment_status=payload.employment_status,
         initial_password=payload.initial_password,
@@ -125,17 +145,33 @@ async def update_employee(
 async def list_tasks(
     employee_id: str | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
+    current_user: dict[str, Any] = Depends(require_roles("HR")),
 ) -> dict[str, Any]:
     db = get_db()
-    query: dict[str, Any] = {}
+    assigned_employees = (
+        await db["employees"].find({"hr_id": current_user["id"]}).to_list(length=500)
+    )
+    emp_map = {str(e["_id"]): e for e in assigned_employees}
+
     if employee_id:
-        query["employee_id"] = employee_id
+        if employee_id not in emp_map:
+            emp_oid = parse_object_id(employee_id, "employee ID")
+            emp = await db["employees"].find_one({"_id": emp_oid})
+            if not emp:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
+            assert_hr_or_admin_employee_access(emp, current_user)
+        target_ids = [employee_id]
+    else:
+        target_ids = list(emp_map.keys())
+
+    if not target_ids:
+        return {"tasks": []}
+
+    query: dict[str, Any] = {"employee_id": {"$in": target_ids}}
     if status_filter:
         query["status"] = status_filter
 
     tasks = await db["onboarding_tasks"].find(query).sort("created_at", -1).to_list(length=1000)
-    employees = await db["employees"].find({}).to_list(length=500)
-    emp_map = {str(e["_id"]): e for e in employees}
 
     enriched = []
     for task in tasks:
@@ -168,20 +204,28 @@ async def create_task(
 
 
 @router.get("/documents")
-async def list_documents(status_filter: str | None = Query(default=None, alias="status")) -> dict[str, Any]:
+async def list_documents(
+    status_filter: str | None = Query(default=None, alias="status"),
+    current_user: dict[str, Any] = Depends(require_roles("HR")),
+) -> dict[str, Any]:
     db = get_db()
-    query: dict[str, Any] = {}
-    if status_filter:
-        query["status"] = status_filter
+    employees = await db["employees"].find({"hr_id": current_user["id"]}).to_list(length=500)
+    emp_map = {str(e["_id"]): e for e in employees}
+    if not emp_map:
+        return {"documents": []}
+
+    query: dict[str, Any] = {"employee_id": {"$in": list(emp_map.keys())}}
+    status_clause = doc_status_query_filter(status_filter)
+    if status_clause is not None:
+        query["status"] = status_clause
 
     docs = await db["documents"].find(query).sort("created_at", -1).to_list(length=1000)
-    employees = await db["employees"].find({}).to_list(length=500)
-    emp_map = {str(e["_id"]): e for e in employees}
 
     enriched = []
     for doc in docs:
         item = serialize_doc(doc, exclude={"stored_path"})
-        emp = emp_map.get(item.get("employee_id", ""))
+        item["status"] = normalize_doc_status(item.get("status"))
+        emp = emp_map.get(str(item.get("employee_id") or ""))
         item["employee_name"] = emp["full_name"] if emp else "Unknown"
         item["employee_email"] = emp["email"] if emp else ""
         item["employee_department"] = emp["department"] if emp else ""
@@ -191,14 +235,23 @@ async def list_documents(status_filter: str | None = Query(default=None, alias="
 
 
 @router.get("/documents/{doc_id}/download")
-async def download_document_hr(doc_id: str):
+async def download_document_hr(
+    doc_id: str,
+    current_user: dict[str, Any] = Depends(require_roles("HR")),
+):
     db = get_db()
     doc_oid = parse_object_id(doc_id, "document ID")
     doc = await db["documents"].find_one({"_id": doc_oid})
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
 
-    safe_path = resolve_safe_stored_path(doc["stored_path"])
+    doc_emp_id = str(doc.get("employee_id") or "").strip()
+    emp = await db["employees"].find_one({"_id": parse_object_id(doc_emp_id, "employee ID")})
+    if not emp:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
+    assert_hr_or_admin_employee_access(emp, current_user)
+
+    safe_path = resolve_safe_stored_path(doc.get("stored_path"))
     return FileResponse(
         path=str(safe_path),
         filename=doc["file_name"],
@@ -212,71 +265,15 @@ async def review_document(
     payload: ReviewDocumentRequest,
     current_user: dict[str, Any] = Depends(require_roles("HR")),
 ) -> dict[str, Any]:
-    db = get_db()
-    doc_oid = parse_object_id(doc_id, "document ID")
-    doc = await db["documents"].find_one({"_id": doc_oid})
-    if not doc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
-
-    reason_text = (payload.reason or payload.review_notes or "").strip()
-    if payload.status == "rejected" and not reason_text:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="A rejection reason is required when rejecting a document.",
-        )
-
-    prev_updated = doc.get("updated_at").isoformat() if isinstance(doc.get("updated_at"), datetime) else str(doc.get("updated_at") or "0")
-    now = datetime.now(timezone.utc)
-    await db["documents"].update_one(
-        {"_id": doc_oid},
-        {
-            "$set": {
-                "status": payload.status,
-                "review_notes": reason_text,
-                "rejection_reason": reason_text if payload.status == "rejected" else "",
-                "reviewed_by": current_user["id"],
-                "reviewed_at": now,
-                "updated_at": now,
-            }
-        },
-    )
-    updated = await db["documents"].find_one({"_id": doc_oid})
-    await sync_task_on_document_verification(
-        db,
-        doc=updated,
+    updated = await perform_document_verification(
+        get_db(),
+        document_id=doc_id,
         decision=payload.status,
-        reason=reason_text,
+        reason_text=(payload.reason or payload.review_notes or "").strip(),
+        current_user=current_user,
+        audit_action="HR_REVIEW_DOCUMENT",
     )
-
-    emp_oid = parse_object_id(doc["employee_id"], "employee ID")
-    emp = await db["employees"].find_one({"_id": emp_oid})
-    if emp:
-        is_approved = payload.status == "approved"
-        await create_notification(
-            db,
-            user_id=emp["user_id"],
-            title="Document Approved" if is_approved else "Document Rejected",
-            message=(
-                f"Your document '{doc['title']}' was approved."
-                if is_approved
-                else f"Your document '{doc['title']}' was rejected. Reason: {reason_text}"
-            ),
-            notif_type="document",
-            link="/employee",
-            event_key=f"doc_verify:{doc_id}:{payload.status}:{prev_updated}",
-        )
-
-    await log_audit(
-        db,
-        actor_id=current_user["id"],
-        actor_email=current_user["email"],
-        actor_role=current_user["role"],
-        action="HR_REVIEW_DOCUMENT",
-        target_type="document",
-        target_id=doc_id,
-        details={"status": payload.status, "review_notes": reason_text},
-    )
-    return {"document": serialize_doc(updated, exclude={"stored_path"})}
+    return {"document": updated}
 
 
 @router.get("/policies")
@@ -505,11 +502,22 @@ async def delete_policy(
 
 
 @router.get("/analytics")
-async def get_onboarding_analytics() -> dict[str, Any]:
+async def get_onboarding_analytics(
+    current_user: dict[str, Any] = Depends(require_roles("HR")),
+) -> dict[str, Any]:
     db = get_db()
-    employees = await db["employees"].find({}).to_list(length=1000)
-    tasks = await db["onboarding_tasks"].find({}).to_list(length=5000)
-    docs = await db["documents"].find({}).to_list(length=5000)
+    employees = await db["employees"].find({"hr_id": current_user["id"]}).to_list(length=1000)
+    emp_ids = [str(e["_id"]) for e in employees]
+    tasks = (
+        await db["onboarding_tasks"].find({"employee_id": {"$in": emp_ids}}).to_list(length=5000)
+        if emp_ids
+        else []
+    )
+    docs = (
+        await db["documents"].find({"employee_id": {"$in": emp_ids}}).to_list(length=5000)
+        if emp_ids
+        else []
+    )
     policies_count = await db["policies"].count_documents({})
 
     total_employees = len(employees)
@@ -532,9 +540,9 @@ async def get_onboarding_analytics() -> dict[str, Any]:
         st = task.get("status", "pending")
         task_status[st] = task_status.get(st, 0) + 1
 
-    doc_status = {"pending": 0, "approved": 0, "rejected": 0}
+    doc_status = {"pending": 0, "approved": 0, "rejected": 0, "reupload_requested": 0}
     for doc in docs:
-        st = doc.get("status", "pending")
+        st = normalize_doc_status(doc.get("status"))
         doc_status[st] = doc_status.get(st, 0) + 1
 
     departments = [
@@ -546,6 +554,21 @@ async def get_onboarding_analytics() -> dict[str, Any]:
         for dept, scores in sorted(dept_map.items())
     ]
 
+    today = datetime.now(timezone.utc).date().isoformat()
+    new_joiners = [
+        {
+            "id": str(emp["_id"]),
+            "full_name": emp.get("full_name", ""),
+            "department": emp.get("department", ""),
+            "designation": emp.get("designation") or emp.get("job_title", ""),
+            "joining_date": emp.get("joining_date") or emp.get("start_date", ""),
+            "onboarding_status": emp.get("onboarding_status", "not_started"),
+            "onboarding_progress": emp.get("onboarding_progress", 0),
+        }
+        for emp in employees
+        if ((emp.get("joining_date") or emp.get("start_date") or "")[:10] >= today)
+    ]
+
     return {
         "summary": {
             "total_employees": total_employees,
@@ -553,9 +576,14 @@ async def get_onboarding_analytics() -> dict[str, Any]:
             "total_tasks": len(tasks),
             "total_documents": len(docs),
             "total_policies": policies_count,
+            "new_joiners_count": len(new_joiners),
+            "in_progress_onboarding": emp_status.get("in_progress", 0),
+            "completed_onboarding": emp_status.get("completed", 0),
+            "pending_onboarding": emp_status.get("not_started", 0),
         },
         "employee_status": emp_status,
         "task_status": task_status,
         "document_status": doc_status,
         "departments": departments,
+        "new_joiners": sorted(new_joiners, key=lambda x: x["joining_date"])[:10],
     }

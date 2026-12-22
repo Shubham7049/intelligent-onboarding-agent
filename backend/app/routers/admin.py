@@ -157,12 +157,52 @@ async def get_system_stats() -> dict[str, Any]:
     total_users = len(users)
     inactive_users = total_users - active_users
 
-    employees_count = await db["employees"].count_documents({})
+    employees = await db["employees"].find({}).to_list(length=1000)
+    pending_docs = await db["documents"].find(
+        {"status": {"$in": ["pending", "PENDING", "Pending"]}}
+    ).to_list(length=5000)
+
+    employees_count = len(employees)
     tasks_count = await db["onboarding_tasks"].count_documents({})
     documents_count = await db["documents"].count_documents({})
     policies_count = await db["policies"].count_documents({})
     audit_count = await db["audit_logs"].count_documents({})
     recent_logs = await db["audit_logs"].find({}).sort("created_at", -1).limit(15).to_list(length=15)
+
+    emp_hr_map = {str(e["_id"]): (e.get("hr_id") or "").strip() for e in employees}
+    assigned_counts: dict[str, int] = {}
+    unassigned_employees = 0
+    for emp in employees:
+        hid = (emp.get("hr_id") or "").strip()
+        if hid:
+            assigned_counts[hid] = assigned_counts.get(hid, 0) + 1
+        else:
+            unassigned_employees += 1
+
+    pending_docs_by_hr: dict[str, int] = {}
+    unassigned_pending_docs = 0
+    for doc in pending_docs:
+        hid = emp_hr_map.get(doc.get("employee_id") or "", "")
+        if hid:
+            pending_docs_by_hr[hid] = pending_docs_by_hr.get(hid, 0) + 1
+        else:
+            unassigned_pending_docs += 1
+
+    hr_users = sorted(
+        [u for u in users if u.get("role") == "HR"],
+        key=lambda u: (u.get("full_name") or "").lower(),
+    )
+    hr_representatives = [
+        {
+            "id": str(u["_id"]),
+            "full_name": u.get("full_name", ""),
+            "email": u.get("email", ""),
+            "is_active": bool(u.get("is_active", False)),
+            "assigned_employees": assigned_counts.get(str(u["_id"]), 0),
+            "pending_documents": pending_docs_by_hr.get(str(u["_id"]), 0),
+        }
+        for u in hr_users
+    ]
 
     return {
         "users": {
@@ -177,6 +217,11 @@ async def get_system_stats() -> dict[str, Any]:
             "documents": documents_count,
             "policies": policies_count,
             "audit_logs": audit_count,
+        },
+        "hr_workload": {
+            "unassigned_employees": unassigned_employees,
+            "unassigned_pending_documents": unassigned_pending_docs,
+            "hr_representatives": hr_representatives,
         },
         "recent_audit_logs": [serialize_doc(log) for log in recent_logs],
     }

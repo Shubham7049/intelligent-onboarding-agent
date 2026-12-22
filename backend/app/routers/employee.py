@@ -14,6 +14,7 @@ from app.services.audit import create_notification, log_audit
 from app.services.onboarding import (
     check_upcoming_task_deadlines,
     enrich_task_metadata,
+    get_assigned_hr_recipients,
     redact_employee_for_role,
     resolve_safe_stored_path,
     sync_policy_acknowledgement_task,
@@ -148,7 +149,7 @@ async def upload_document(
         "title": title.strip(),
         "doc_type": doc_type.strip(),
         "file_name": original_name,
-        "stored_path": str(stored_path),
+        "stored_path": stored_path.name,
         "mime_type": mime_type,
         "file_size": file_size,
         "submission_notes": note_clean,
@@ -172,15 +173,16 @@ async def upload_document(
         submission_notes=note_clean if note_clean else None,
     )
 
-    hr_users = await db["users"].find({"role": "HR", "is_active": True}).to_list(length=50)
-    for hr_user in hr_users:
+    hr_recipients = await get_assigned_hr_recipients(db, emp)
+    for hr_user in hr_recipients:
+        target_link = "/hr" if hr_user.get("role") == "HR" else "/admin"
         await create_notification(
             db,
             user_id=str(hr_user["_id"]),
             title="Document Submitted",
             message=f"{emp['full_name']} uploaded '{title.strip()}' ({doc_type.strip()}) for review.",
             notif_type="document",
-            link="/hr",
+            link=target_link,
             event_key=f"doc_submitted:{doc_id}:{now.isoformat()}:{hr_user['_id']}",
         )
 
@@ -208,10 +210,10 @@ async def download_my_document(
     doc = await db["documents"].find_one({"_id": doc_oid})
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
-    if doc.get("employee_id") != str(emp["_id"]):
+    if str(doc.get("employee_id") or "").strip() != str(emp["_id"]):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
 
-    safe_path = resolve_safe_stored_path(doc["stored_path"])
+    safe_path = resolve_safe_stored_path(doc.get("stored_path"))
     return FileResponse(
         path=str(safe_path),
         filename=doc["file_name"],
@@ -312,8 +314,9 @@ async def acknowledge_company_policy(
         submission_notes=note_clean if note_clean else None,
     )
 
-    hr_users = await db["users"].find({"role": "HR", "is_active": True}).to_list(length=50)
-    for hr_user in hr_users:
+    hr_recipients = await get_assigned_hr_recipients(db, emp)
+    for hr_user in hr_recipients:
+        target_link = "/hr" if hr_user.get("role") == "HR" else "/admin"
         await create_notification(
             db,
             user_id=str(hr_user["_id"]),
@@ -324,7 +327,7 @@ async def acknowledge_company_policy(
                 else f"{emp['full_name']} acknowledged policy '{policy.get('title')}' (v{policy_version})."
             ),
             notif_type="policy",
-            link="/hr",
+            link=target_link,
             event_key=f"policy_ack:{emp_id}:{policy_id}:v{policy_version}:{hr_user['_id']}",
         )
 
